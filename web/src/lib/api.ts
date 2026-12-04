@@ -692,12 +692,12 @@ export const api = {
     taskId: string,
     caseId: number,
     findingId: number,
-    patch: { link_note?: string; position?: number },
+    patchBody: { link_note?: string; position?: number },
     expectedVersion: number,
   ) =>
     patch<{ version: number }>(
       `/tasks/${encodeURIComponent(taskId)}/finding-cases/${caseId}/members/${findingId}`,
-      { ...patch, expected_version: expectedVersion },
+      { ...patchBody, expected_version: expectedVersion },
     ),
   removeFindingCaseMember: (taskId: string, caseId: number, findingId: number, expectedVersion: number) =>
     del<{ version: number }>(
