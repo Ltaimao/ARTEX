@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -37,40 +38,6 @@ func TestBuiltinToolSeeds(t *testing.T) {
 	if ts, ok := byKey["add_task_scope"]; !ok || len(ts.Agents) == 0 {
 		t.Errorf("add_task_scope not seeded / has no agent binding: %v", ts.Agents)
 	}
-	// run_nuclei (P0-1) is bound to worker and requires a target; the seed
-	// is what wireTools uses to insert the tools-table row at startup.
-	rn, ok := byKey["run_nuclei"]
-	if !ok {
-		t.Errorf("run_nuclei not seeded")
-	} else {
-		hasWorker := false
-		for _, a := range rn.Agents {
-			if a == "worker" {
-				hasWorker = true
-			}
-		}
-		if !hasWorker {
-			t.Errorf("run_nuclei agents = %v, want to include worker", rn.Agents)
-		}
-		req, _ := rn.Schema["required"].([]any)
-		if req == nil {
-			// norma's InputSchema may encode required as []string.
-			if rs, ok := rn.Schema["required"].([]string); ok {
-				for _, r := range rs {
-					req = append(req, r)
-				}
-			}
-		}
-		hasTarget := false
-		for _, r := range req {
-			if r == "target" {
-				hasTarget = true
-			}
-		}
-		if !hasTarget {
-			t.Errorf("run_nuclei schema required = %v, want target", req)
-		}
-	}
 	// SDK generic tools (incl. sleep, now part of DefaultTools) are deliberately NOT
 	// seeded — every agent owns them; they flow through ToolResolve untouched.
 	for _, k := range []string{"Bash", "Read", "Write", "Edit", "Grep", "sleep"} {
@@ -78,6 +45,46 @@ func TestBuiltinToolSeeds(t *testing.T) {
 			t.Errorf("SDK tool %q should not be seeded", k)
 		}
 	}
+}
+
+// TestObjDropsBlankRequired: obj never emits a blank required name, and omits the
+// "required" key entirely when no real name is left.
+func TestObjDropsBlankRequired(t *testing.T) {
+	if got, ok := obj(map[string]any{}, "")["required"]; ok {
+		t.Errorf(`obj(props, "") required = %v, want no required key`, got)
+	}
+	got, _ := obj(map[string]any{}, " ", "x")["required"].([]string)
+	if len(got) != 1 || got[0] != "x" {
+		t.Errorf(`obj(props, " ", "x") required = %v, want [x]`, got)
+	}
+}
+
+// TestListTaskCredentialsSchemaHasNoBlankRequired guards the seeded schema of the
+// parameterless list_task_credentials tool: "required": [""] is rejected by strict
+// providers, which fails every worker run.
+func TestListTaskCredentialsSchemaHasNoBlankRequired(t *testing.T) {
+	for _, s := range BuiltinToolSeeds() {
+		if s.Key != "list_task_credentials" {
+			continue
+		}
+		raw, err := json.Marshal(s.Schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var schema struct {
+			Required []string `json:"required"`
+		}
+		if err := json.Unmarshal(raw, &schema); err != nil {
+			t.Fatalf("schema %s: %v", raw, err)
+		}
+		for _, r := range schema.Required {
+			if strings.TrimSpace(r) == "" {
+				t.Errorf("blank required entry in schema %s", raw)
+			}
+		}
+		return
+	}
+	t.Fatal("list_task_credentials not seeded")
 }
 
 // TestDecorateToolInjectsDefaults verifies a schema "default" fills a missing param

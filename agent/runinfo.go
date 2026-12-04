@@ -20,7 +20,6 @@ type RunInfo struct {
 	ExplorationID int64  // exploration id; 0 when unknown
 	IntentID      int64  // worker's intent node; 0 for planner/mainagent/chat
 	SessionID     string // chat conversation id; empty for task runs
-	WorkDir       string // active agent run working directory; used for stdio MCP CWD
 }
 
 // explorationID reads a store's exploration id, tolerating a nil store (planner and
@@ -46,3 +45,23 @@ func RunInfoFrom(ctx context.Context) RunInfo {
 	}
 	return RunInfo{}
 }
+
+// SourceTasksFrom reads the trigger source task ids of a chat run (nil when none
+// attached). ChatAgent turns are attributed with RunInfo{SessionID} only, so a
+// reporter conversation triggered by task events carries those ids here instead:
+// the run start attaches them, never the model's tool arguments.
+func SourceTasksFrom(ctx context.Context) []int64 {
+	ids, _ := ctx.Value(sourceTasksKey{}).([]int64)
+	return ids
+}
+
+// WithSourceTasks attaches the task ids whose trigger events started this chat
+// run. Same server-owned pattern as RunInfo: the agent cannot set or widen it.
+func WithSourceTasks(ctx context.Context, ids []int64) context.Context {
+	if len(ids) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, sourceTasksKey{}, append([]int64(nil), ids...))
+}
+
+type sourceTasksKey struct{}

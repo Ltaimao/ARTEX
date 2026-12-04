@@ -1,4 +1,5 @@
 "use client";
+
 import * as React from "react";
 
 import Link from "next/link";
@@ -14,22 +15,18 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
-import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
+import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { FindingRetest } from "@/lib/types";
 
-const statusLabels = (ui: UITranslate) => ({
-  pending: ui("screen.8c50c1341b8619"),
-  running: ui("screen.9426ed1cf45977"),
-  completed: ui("screen.f28461bb49c856"),
-  failed: ui("screen.cf754809185d48"),
-  stopped: ui("screen.f006455e3baf2b"),
-});
-const verdictLabels = (ui: UITranslate) => ({
-  reproduced: ui("screen.a92df06d2cb3b5"),
-  fixed: ui("screen.74752935511725"),
-  inconclusive: ui("screen.effdfa4936e84e"),
-});
+const statusLabels = {
+  pending: t("Waiting to start"),
+  running: t("Retesting"),
+  completed: t("Completed"),
+  failed: t("Retest failed"),
+  stopped: t("Stopped"),
+};
+const verdictLabels = { reproduced: t("Still reproducible"), fixed: t("Fixed"), inconclusive: t("Inconclusive") };
 
 function active(r: FindingRetest) {
   return r.status === "pending" || r.status === "running";
@@ -46,8 +43,6 @@ export function FindingRetestPanel({
   readOnly?: boolean;
   onCompleted?: () => void;
 }) {
-  const { ui } = useUITranslation();
-
   const [items, setItems] = React.useState<FindingRetest[] | null>(null);
   const [error, setError] = React.useState("");
   const [open, setOpen] = React.useState(false);
@@ -90,21 +85,23 @@ export function FindingRetestPanel({
     <Card>
       <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
         <div className="flex flex-col gap-1.5">
-          <CardTitle>{ui("screen.34e46240160a0e")}</CardTitle>
-          <CardDescription>{ui("screen.3b1058214c4125")}</CardDescription>
+          <CardTitle>{t("Vulnerability retest")}</CardTitle>
+          <CardDescription>
+            {t("Verifies the current state in a separate session, keeping each retest's verdict and evidence.")}
+          </CardDescription>
         </div>
         {running?.conversation_id != null ? (
           <Button asChild variant="outline" size="sm">
-            <Link href={`/chat?c=${running.conversation_id}`} title={ui("screen.5a43849420b2d1")}>
+            <Link href={`/chat?c=${running.conversation_id}`} title={t("View the running retest session")}>
               <Spinner data-icon="inline-start" aria-hidden="true" />
-              {ui("screen.9426ed1cf45977")}
+              {t("Retesting")}
             </Link>
           </Button>
         ) : null}
         {!running && !readOnly ? (
           <Button size="sm" onClick={() => setOpen(true)} disabled={items === null || !!error}>
             <RotateCcwIcon data-icon="inline-start" />
-            {ui("screen.6ab221ef2cd0f3")}
+            {t("Start retest")}
           </Button>
         ) : null}
       </CardHeader>
@@ -112,10 +109,9 @@ export function FindingRetestPanel({
         {error ? (
           <Alert variant="destructive">
             <AlertDescription>
-              {ui("screen.ad033600815ca0")}
-              {error}
+              {t("Failed to load retest records: {error}", { error })}
               <Button variant="outline" size="sm" onClick={() => void load()}>
-                {ui("screen.b8784c8dd5636f")}
+                {t("Retry")}
               </Button>
             </AlertDescription>
           </Alert>
@@ -124,8 +120,10 @@ export function FindingRetestPanel({
         {!error && items?.length === 0 ? (
           <Empty>
             <EmptyHeader>
-              <EmptyTitle>{ui("screen.4b33fc3e8fa350")}</EmptyTitle>
-              <EmptyDescription>{ui("screen.b999f8c638bf88")}</EmptyDescription>
+              <EmptyTitle>{t("No retest records")}</EmptyTitle>
+              <EmptyDescription>
+                {t("Once the fix is deployed, start a retest to compare new and old evidence.")}
+              </EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : null}
@@ -137,18 +135,18 @@ export function FindingRetestPanel({
                     variant={item.status === "completed" && item.verdict === "reproduced" ? "destructive" : "secondary"}
                   >
                     {item.status === "completed" && item.verdict
-                      ? verdictLabels(ui)[item.verdict]
-                      : statusLabels(ui)[item.status]}
+                      ? verdictLabels[item.verdict]
+                      : statusLabels[item.status]}
                   </Badge>
                   <span className="text-muted-foreground text-xs">
-                    #{item.id} · {new Date(item.created_at).toLocaleString(ui("screen.91610255157661"))}
+                    #{item.id} · {new Date(item.created_at).toLocaleString(intlLocale)}
                   </span>
                   {item.conversation_id != null ? (
                     <Button asChild variant="ghost" size="sm" className="ml-auto">
-                      <Link href={`/chat?c=${item.conversation_id}`}>{ui("screen.f2b4237b35f0b3")}</Link>
+                      <Link href={`/chat?c=${item.conversation_id}`}>{t("View session")}</Link>
                     </Button>
                   ) : (
-                    <span className="text-muted-foreground text-xs">{ui("screen.495e7952925d71")}</span>
+                    <span className="text-muted-foreground text-xs">{t("Conversation deleted")}</span>
                   )}
                 </div>
                 {item.status === "completed" && item.summary ? (
@@ -159,13 +157,12 @@ export function FindingRetestPanel({
                 ) : null}
                 {item.notes ? (
                   <p className="whitespace-pre-wrap break-words text-muted-foreground text-xs">
-                    {ui("screen.3788b51dd962ff")}
-                    {item.notes}
+                    {t("Notes: {notes}", { notes: item.notes })}
                   </p>
                 ) : null}
                 {item.status === "completed" && item.evidence ? (
                   <details className="min-w-0">
-                    <summary className="cursor-pointer text-sm">{ui("screen.081f05b74d3d58")}</summary>
+                    <summary className="cursor-pointer text-sm">{t("Retest evidence")}</summary>
                     <div className="mt-3 overflow-x-auto">
                       <Markdown text={item.evidence} />
                     </div>

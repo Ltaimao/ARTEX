@@ -12,83 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
-
-func TestFindingGroupsNoResultStopReason(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { m.Close() })
-	marker := fmt.Sprintf("__no_result_groups_%d__", time.Now().UnixNano())
-	task, err := m.CreateTask("stopped finding group", "goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := mustTaskID(t, task.ID)
-	t.Cleanup(func() {
-		if _, err := m.pg.Exec(`DELETE FROM findings WHERE vulnclass=$1`, marker); err != nil {
-			t.Error(err)
-		}
-		if err := m.pg.DeleteTask(id); err != nil {
-			t.Error(err)
-		}
-	})
-	for _, taskID := range []int64{id, 0} {
-		if _, err := m.pg.AddFinding(taskID, 0, marker, "", db.SeverityHigh, "", "", "test", nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	engine := NewEngine(m)
-	engine.SetAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) { return &agent.Planner{}, &agent.Worker{} })
-	engine.started.Store(task.ID, true)
-	for _, tc := range []struct {
-		name, dbStatus, dbReason, liveStatus, liveReason, wantStatus, wantReason string
-		live                                                                     bool
-	}{
-		{name: "persisted no result", dbStatus: "timeout", dbReason: db.StopReasonNoResult, wantStatus: "timeout", wantReason: db.StopReasonNoResult},
-		{name: "persisted timeout", dbStatus: "timeout", wantStatus: "timeout"},
-		{name: "live no result overrides database", dbStatus: "running", live: true, liveStatus: "timeout", liveReason: db.StopReasonNoResult, wantStatus: "timeout", wantReason: db.StopReasonNoResult},
-		{name: "live timeout clears stale reason", dbStatus: "timeout", dbReason: db.StopReasonNoResult, live: true, liveStatus: "timeout", wantStatus: "timeout"},
-		{name: "revival clears stale reason", dbStatus: "timeout", dbReason: db.StopReasonNoResult, live: true, liveStatus: "running", wantStatus: "running"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := m.pg.Exec(`UPDATE tasks SET status=$2, stop_reason=$3 WHERE id=$1`, id, tc.dbStatus, tc.dbReason); err != nil {
-				t.Fatal(err)
-			}
-			task.updateLifecycle(func(s *taskLifecycleState) { s.Status = tc.liveStatus; s.StopReason = tc.liveReason })
-			s := &Server{m: m}
-			if tc.live {
-				s.engine = engine
-			}
-			rec := httptest.NewRecorder()
-			s.findingGroups(rec, httptest.NewRequest(http.MethodGet, "/api/exploration/findings/groups?vulnclass="+marker, nil))
-			if rec.Code != http.StatusOK {
-				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-			}
-			var page struct {
-				Items []map[string]any `json:"items"`
-			}
-			if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
-				t.Fatal(err)
-			}
-			if len(page.Items) != 2 {
-				t.Fatalf("groups=%s", rec.Body.String())
-			}
-			for _, group := range page.Items {
-				wantStatus, wantReason := tc.wantStatus, tc.wantReason
-				if group["task_id"] == nil {
-					wantStatus, wantReason = "", ""
-				}
-				if group["task_status"] != wantStatus || group["task_stop_reason"] != wantReason {
-					t.Fatalf("group=%+v want status=%q reason=%q", group, wantStatus, wantReason)
-				}
-			}
-		})
-	}
-}
 
 func TestFindingPaginationParam(t *testing.T) {
 	for _, test := range []struct {
@@ -114,7 +39,7 @@ func TestFindingPaginationParam(t *testing.T) {
 func TestFindingGroupsReturnsTaskBucketsAndNormalizesPagination(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	defer m.Close()
 	marker := fmt.Sprintf("__server_finding_groups_%d__", time.Now().UnixNano())
@@ -224,7 +149,7 @@ func TestFindingGroupsReturnsTaskBucketsAndNormalizesPagination(t *testing.T) {
 func TestDeepenFindingCreatesAuditedIntentAndRevivesTask(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	defer m.Close()
 
@@ -253,7 +178,7 @@ func TestDeepenFindingCreatesAuditedIntentAndRevivesTask(t *testing.T) {
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx}
 	live, unsubscribe := s.engine.Broadcaster().Subscribe(task.ID)
 	defer unsubscribe()
-	body := bytes.NewBufferString(`{"description":"验证完整利用链并保留可复现证据"}`)
+	body := bytes.NewBufferString(`{"description":"verify the full exploitation chain and retain reproducible evidence"}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/exploration/findings/1/deepen", body)
 	req.SetPathValue("id", strconv.FormatInt(findingID, 10))
 	rec := httptest.NewRecorder()
@@ -291,7 +216,7 @@ func TestDeepenFindingCreatesAuditedIntentAndRevivesTask(t *testing.T) {
 	var persistedAudit db.Activity
 	auditCount := 0
 	for _, item := range activity {
-		if item.Worker == "system" && strings.Contains(item.Summary, "人工提交漏洞深入利用意图") {
+		if item.Worker == "system" && strings.Contains(item.Summary, "manually submitted vulnerability deep-exploitation intent") {
 			persistedAudit = item
 			auditCount++
 		}
@@ -353,7 +278,7 @@ func TestDeepenFindingValidatesDescription(t *testing.T) {
 func TestDeepenAdmissionFailureDiscardsFollowUpIntent(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	defer m.Close()
 	task, err := m.CreateTask("deepen rollback", "leave no orphan intent", nil, 0, 0)
@@ -361,15 +286,19 @@ func TestDeepenAdmissionFailureDiscardsFollowUpIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	var findingID int64
 	defer func() {
 		_, _ = m.pg.Exec(`UPDATE tasks SET deleted_at=NULL WHERE id=$1`, taskID)
+		if findingID > 0 {
+			_, _ = m.pg.DeleteFinding(findingID)
+		}
 		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
 	}()
 	findingNodeID, err := task.Store.AddNode(db.KindFinding, map[string]any{"summary": "source"}, 5, "confirmed", "worker", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	findingID, err := m.pg.AddFinding(taskID, findingNodeID, "test", "source", db.SeverityHigh, "source", "", "worker", nil)
+	findingID, err = m.pg.AddFinding(taskID, findingNodeID, "test", "source", db.SeverityHigh, "source", "", "worker", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,158 +343,5 @@ func TestDeepenAdmissionFailureDiscardsFollowUpIntent(t *testing.T) {
 	}
 	if activitiesAfter != activitiesBefore {
 		t.Fatalf("failed admission left an orphan audit: before=%d after=%d", activitiesBefore, activitiesAfter)
-	}
-}
-
-func TestDeleteFindingsValidation(t *testing.T) {
-	s := &Server{}
-	for _, tc := range []struct {
-		name string
-		url  string
-		body string
-	}{
-		{name: "missing scope", url: "/api/exploration/findings", body: `{}`},
-		{name: "empty body and query", url: "/api/exploration/findings", body: ""},
-		{name: "bad scope", url: "/api/exploration/findings", body: `{"scope":"unknown"}`},
-		{name: "selected without ids", url: "/api/exploration/findings", body: `{"scope":"selected","ids":[]}`},
-		{name: "selected bad string id", url: "/api/exploration/findings", body: `{"scope":"selected","ids":["abc"]}`},
-		{name: "selected zero id", url: "/api/exploration/findings", body: `{"scope":"selected","ids":[0]}`},
-		{name: "selected negative id", url: "/api/exploration/findings", body: `{"scope":"selected","ids":["-5"]}`},
-		{name: "selected query bad id", url: "/api/exploration/findings?scope=selected&ids=1,bad", body: ""},
-		{name: "invalid json", url: "/api/exploration/findings", body: `{`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			var body *strings.Reader
-			if tc.body != "" {
-				body = strings.NewReader(tc.body)
-			}
-			var req *http.Request
-			if body != nil {
-				req = httptest.NewRequest(http.MethodDelete, tc.url, body)
-			} else {
-				req = httptest.NewRequest(http.MethodDelete, tc.url, nil)
-			}
-			s.deleteFindings(rec, req)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-			}
-		})
-	}
-}
-
-func TestDeleteFindingsEndpoint(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { m.Close() })
-
-	marker := fmt.Sprintf("__cleanup_endpoint_%d__", time.Now().UnixNano())
-	task, err := m.CreateTask("cleanup endpoint test", "goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	taskID := mustTaskID(t, task.ID)
-	t.Cleanup(func() {
-		_, _ = m.pg.Exec(`DELETE FROM findings WHERE vulnclass=$1`, marker)
-		_, _ = m.pg.Exec(`UPDATE tasks SET deleted_at=NULL WHERE id=$1`, taskID)
-		_ = m.pg.DeleteTask(taskID)
-	})
-
-	f1, err := m.pg.AddFinding(taskID, 0, marker, "first", db.SeverityHigh, "s1", "p1", "test", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f2, err := m.pg.AddFinding(taskID, 0, marker, "second", db.SeverityLow, "s2", "p2", "test", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f3, err := m.pg.AddFinding(0, 0, marker, "orphan", db.SeverityMedium, "s3", "p3", "test", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	s := &Server{m: m}
-
-	// Validation errors.
-	for _, tc := range []struct {
-		name string
-		url  string
-		body string
-	}{
-		{name: "missing scope", url: "/api/exploration/findings", body: `{}`},
-		{name: "bad scope", url: "/api/exploration/findings", body: `{"scope":"unknown"}`},
-		{name: "selected without ids", url: "/api/exploration/findings", body: `{"scope":"selected","ids":[]}`},
-		{name: "selected bad id", url: "/api/exploration/findings", body: `{"scope":"selected","ids":["abc"]}`},
-		{name: "invalid json", url: "/api/exploration/findings", body: `{`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodDelete, tc.url, strings.NewReader(tc.body))
-			s.deleteFindings(rec, req)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-			}
-		})
-	}
-
-	// Selected delete via JSON body (string id).
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodDelete, "/api/exploration/findings",
-		strings.NewReader(fmt.Sprintf(`{"scope":"selected","ids":["%d"]}`, f1)))
-	s.deleteFindings(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("selected delete status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	var resp struct {
-		Deleted int64 `json:"deleted"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Deleted != 1 {
-		t.Fatalf("selected delete resp=%s err=%v", rec.Body.String(), err)
-	}
-
-	// Filtered delete via JSON body filters (unassigned only).
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodDelete, "/api/exploration/findings",
-		strings.NewReader(fmt.Sprintf(`{"scope":"filtered","filters":{"vulnclass":%q,"task_id":%q}}`, marker, db.FindingUnassignedTask)))
-	s.deleteFindings(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("filtered delete status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Deleted != 1 {
-		t.Fatalf("filtered delete resp=%s err=%v", rec.Body.String(), err)
-	}
-	if got, _ := m.pg.GetFinding(f3); got != nil {
-		t.Fatalf("f3 should have been deleted")
-	}
-
-	// Archive-state conflict returns 409.
-	if _, err := m.pg.Exec(`UPDATE tasks SET deleted_at=now() WHERE id=$1`, taskID); err != nil {
-		t.Fatal(err)
-	}
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodDelete, "/api/exploration/findings",
-		strings.NewReader(fmt.Sprintf(`{"scope":"selected","ids":[%d]}`, f2)))
-	s.deleteFindings(rec, req)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("archive conflict status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if _, err := m.pg.Exec(`UPDATE tasks SET deleted_at=NULL WHERE id=$1`, taskID); err != nil {
-		t.Fatal(err)
-	}
-
-	// Query-string fallback for filtered cleanup.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodDelete, "/api/exploration/findings?scope=filtered&vulnclass="+marker, nil)
-	s.deleteFindings(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("query filtered delete status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Deleted != 1 {
-		t.Fatalf("query filtered delete resp=%s err=%v", rec.Body.String(), err)
-	}
-	if got, _ := m.pg.GetFinding(f2); got != nil {
-		t.Fatalf("f2 should have been deleted")
 	}
 }

@@ -1,13 +1,16 @@
 // Package config loads runtime configuration from a JSON file, with environment
-// variables taking precedence. Currently it carries the PostgreSQL connection.
+// variables taking precedence where supported.
 package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -26,8 +29,9 @@ type Database struct {
 
 // Config is the on-disk config file shape.
 type Config struct {
-	Database Database `json:"database"`
-	SkillDir string   `json:"skill_dir"`
+	Database       Database       `json:"database"`
+	SkillDir       string         `json:"skill_dir"`
+	TaskUserAgents TaskUserAgents `json:"task_user_agents,omitempty"`
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and
@@ -48,6 +52,19 @@ func BaseDir() string {
 	dir := filepath.Dir(exe)
 	if isGoRunDir(dir) {
 		return "." // throwaway `go run` binary → use CWD
+	}
+	return dir
+}
+
+// KeyDir holds jwt.key and secret.key: ARTEX_JWT_KEY_DIR (the Docker image points
+// it at the /app/keys volume) or the base dir. Never the browsable data dir.
+func KeyDir() string {
+	dir := strings.TrimSpace(os.Getenv("ARTEX_JWT_KEY_DIR"))
+	if dir == "" {
+		dir = BaseDir()
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
 	}
 	return dir
 }
@@ -96,16 +113,29 @@ func Path() string {
 	return candidates[0]
 }
 
-// Load reads and parses the config file. A missing/unreadable file yields a zero
-// Config (so callers fall back to defaults) rather than an error.
-func Load() Config {
-	var c Config
-	b, err := os.ReadFile(Path())
-	if err != nil {
-		return c
+// Load reads and parses the config file. A missing file yields a zero Config (so
+// callers fall back to defaults). A file that exists but cannot be read or parsed
+// is an error: ignoring it would run with defaults the operator did not choose.
+func Load() (Config, error) {
+	path := Path()
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Config{}, nil
 	}
-	_ = json.Unmarshal(b, &c)
-	return c
+	if err != nil {
+		return Config{}, fmt.Errorf("read config file %s: %w", path, err)
+	}
+	var disk struct {
+		Config
+		LegacyTaskUserAgents json.RawMessage `json:"assessment_identification"`
+	}
+	if err := json.Unmarshal(b, &disk); err != nil {
+		return Config{}, fmt.Errorf("parse config file %s: %w", path, err)
+	}
+	if disk.LegacyTaskUserAgents != nil {
+		return Config{}, fmt.Errorf("parse config file %s: assessment_identification was replaced by task_user_agents. Move each task entry to task_user_agents with its origins list", path)
+	}
+	return disk.Config, nil
 }
 
 // SkillDir returns the skill root directory with precedence:
@@ -113,22 +143,36 @@ func Load() Config {
 //	env ARTEX_SKILL_DIR  >  config file (skill_dir)  >  BaseDir()/skills
 //
 // The directory is created if it does not exist.
-func SkillDir() string {
+func SkillDir() (string, error) {
 	var d string
 	if v := strings.TrimSpace(os.Getenv("ARTEX_SKILL_DIR")); v != "" {
 		d = v
-	} else if v := strings.TrimSpace(Load().SkillDir); v != "" {
-		d = v
 	} else {
-		d = filepath.Join(BaseDir(), "skills")
+		c, err := Load()
+		if err != nil {
+			return "", err
+		}
+		if v := strings.TrimSpace(c.SkillDir); v != "" {
+			d = v
+		} else {
+			d = filepath.Join(BaseDir(), "skills")
+		}
 	}
 	_ = os.MkdirAll(d, 0o755)
-	return d
+	return d, nil
 }
 
 // PostgresDSN resolves the connection string with precedence:
 //
-//	env ARTEX_PG_DSN  >  config file (database.dsn, or assembled from fields)
+//	env ARTEX_PG_DSN
+//	  >  env ARTEX_PG_HOST / ARTEX_PG_PORT / ARTEX_PG_USER / ARTEX_PG_PASSWORD /
+//	     ARTEX_PG_DBNAME / ARTEX_PG_SSLMODE
+//	  >  config file (database.dsn, or assembled from fields)
+//
+// The component variables are how Docker Compose passes a password that contains
+// URL-special characters: the password stays a raw environment value, and
+// buildDSN percent-encodes it. An explicit ARTEX_PG_DSN is returned unchanged,
+// so a value that was already assembled by something else is not rewritten.
 //
 // There is NO built-in fallback: when neither source supplies a database config,
 // it returns an error naming the config path it inspected, so startup fails loudly
@@ -136,16 +180,49 @@ func SkillDir() string {
 // DSN came from (for startup logging).
 func PostgresDSN() (dsn, source string, err error) {
 	if v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")); v != "" {
-		return v, "环境变量 ARTEX_PG_DSN", nil
+		return v, "environment variable ARTEX_PG_DSN", nil
 	}
-	db := Load().Database
+	if d, ok, err := postgresDSNFromEnv(); ok || err != nil {
+		return d, "environment variables ARTEX_PG_HOST/USER/PASSWORD/DBNAME", err
+	}
+	c, err := Load()
+	if err != nil {
+		return "", "", err
+	}
+	db := c.Database
 	if d := strings.TrimSpace(db.DSN); d != "" {
-		return d, "配置文件 " + Path() + " (database.dsn)", nil
+		return d, "config file " + Path() + " (database.dsn)", nil
 	}
 	if db.Host != "" || db.DBName != "" || db.User != "" {
-		return db.buildDSN(), "配置文件 " + Path() + " (database 字段)", nil
+		return db.buildDSN(), "config file " + Path() + " (database fields)", nil
 	}
-	return "", "", fmt.Errorf("未找到数据库配置：环境变量 ARTEX_PG_DSN 未设置，且配置文件 %s 未提供 database（dsn 或 host/user/dbname）。请创建该配置文件或设置环境变量后重试", Path())
+	return "", "", fmt.Errorf("no database config found: ARTEX_PG_DSN is not set, ARTEX_PG_HOST/USER/PASSWORD/DBNAME are not set, and config file %s provides no database (dsn or host/user/dbname). Create the config file or set the environment variable and retry", Path())
+}
+
+// postgresDSNFromEnv assembles a URL from the component environment variables.
+// ok is false when none of them is set. The password is not trimmed: a space is
+// a legal character and is the case docker-compose used to break.
+func postgresDSNFromEnv() (dsn string, ok bool, err error) {
+	host := strings.TrimSpace(os.Getenv("ARTEX_PG_HOST"))
+	user := strings.TrimSpace(os.Getenv("ARTEX_PG_USER"))
+	password := os.Getenv("ARTEX_PG_PASSWORD")
+	dbname := strings.TrimSpace(os.Getenv("ARTEX_PG_DBNAME"))
+	portStr := strings.TrimSpace(os.Getenv("ARTEX_PG_PORT"))
+	ssl := strings.TrimSpace(os.Getenv("ARTEX_PG_SSLMODE"))
+	if host == "" && user == "" && password == "" && dbname == "" && portStr == "" && ssl == "" {
+		return "", false, nil
+	}
+	port := 0
+	if portStr != "" {
+		n, convErr := strconv.Atoi(portStr)
+		if convErr != nil || n <= 0 || n > 65535 {
+			return "", true, fmt.Errorf("ARTEX_PG_PORT %q is not a TCP port", portStr)
+		}
+		port = n
+	}
+	return Database{
+		Host: host, Port: port, User: user, Password: password, DBName: dbname, SSLMode: ssl,
+	}.buildDSN(), true, nil
 }
 
 func (d Database) buildDSN() string {
@@ -177,16 +254,105 @@ func (d Database) buildDSN() string {
 	return u.String()
 }
 
-// String is a redacted view of the resolved DSN (password masked) for logging.
+// libpqPassword matches the libpq secret keywords: password, and sslpassword
+// (the passphrase of an encrypted client key), in any letter case.
+var libpqPassword = regexp.MustCompile(`(?i)\b((?:ssl)?password)\s*=\s*`)
+
+// isDSNSecretParam reports whether a URL query parameter carries a secret.
+func isDSNSecretParam(key string) bool {
+	k := strings.ToLower(key)
+	return k == "password" || k == "sslpassword"
+}
+
+// redactKeywordPasswords consumes escaped characters as part of the password,
+// including escaped whitespace and quotes. An unterminated quoted value consumes
+// the rest of the input: malformed configuration must not reveal its secret.
+func redactKeywordPasswords(dsn string) string {
+	var out strings.Builder
+	for {
+		loc := libpqPassword.FindStringSubmatchIndex(dsn)
+		if loc == nil {
+			out.WriteString(dsn)
+			return out.String()
+		}
+		out.WriteString(dsn[:loc[0]])
+		out.WriteString(strings.ToLower(dsn[loc[2]:loc[3]]) + "=****")
+		i := loc[1]
+		var quote byte
+		if i < len(dsn) && (dsn[i] == '\'' || dsn[i] == '"') {
+			quote = dsn[i]
+			i++
+		}
+		for i < len(dsn) {
+			c := dsn[i]
+			if c == '\\' {
+				i++
+				if i < len(dsn) {
+					i++
+				}
+				continue
+			}
+			if quote != 0 {
+				i++
+				if c == quote {
+					break
+				}
+			} else {
+				if strings.ContainsRune(" \t\r\n\v\f", rune(c)) {
+					break
+				}
+				i++
+			}
+		}
+		dsn = dsn[i:]
+	}
+}
+
+// Redact is a log-safe view of a PostgreSQL DSN. It masks URL userinfo
+// passwords, `?password=` and `?sslpassword=` query values, and libpq
+// `password=` and `sslpassword=` keywords, in any letter case.
+// Unrecognised input still runs the userinfo and keyword masks so a parse
+// failure cannot print the secret.
 func Redact(dsn string) string {
-	u, err := url.Parse(dsn)
-	if err != nil {
+	if dsn == "" {
 		return dsn
 	}
-	if u.User != nil {
-		if _, hasPw := u.User.Password(); hasPw {
-			u.User = url.UserPassword(u.User.Username(), "****")
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		if u.Opaque != "" {
+			return u.Scheme + ":[redacted]"
+		}
+		if u.User != nil {
+			if _, hasPw := u.User.Password(); hasPw {
+				u.User = url.UserPassword(u.User.Username(), "****")
+			}
+		}
+		q := u.Query()
+		masked := false
+		for k := range q {
+			if isDSNSecretParam(k) {
+				q[k] = []string{"****"}
+				masked = true
+			}
+		}
+		if masked {
+			u.RawQuery = q.Encode()
+		}
+		return u.String()
+	}
+	// A URL whose password has an unencoded # / ? or % does not parse; its
+	// password still runs from the first : after the scheme to the last @.
+	if i := strings.Index(dsn, "://"); i >= 0 {
+		if at := strings.LastIndex(dsn, "@"); at > i {
+			if c := strings.Index(dsn[i+3:at], ":"); c >= 0 {
+				dsn = dsn[:i+3+c+1] + "****" + dsn[at:]
+			}
 		}
 	}
-	return fmt.Sprintf("%s", u.String())
+	lower := strings.ToLower(strings.TrimSpace(dsn))
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		// Fail closed: a malformed URL (e.g. raw '%' in password or bad port) may
+		// carry user:pass@ that keyword=value redaction will not match.
+		return "postgres://[redacted]"
+	}
+	return redactKeywordPasswords(dsn)
 }

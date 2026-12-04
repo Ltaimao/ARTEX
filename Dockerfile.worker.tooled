@@ -1,0 +1,79 @@
+# ARTEX isolated per-task worker image (CONTRACT.md §4) — tooled variant.
+# Based on BaaRai v0.7.1 upstream Dockerfile.worker, plus the 24 pentest
+# tools ported from the old (RuoJi6) stack /opt/ARTEX/Dockerfile (2026-12-04
+# verified set). Built locally as artex-worker:tooled-0.7.1, never pushed.
+# Runs as uid/gid 10001, read-only rootfs, cap_drop ALL, no-new-privileges,
+# mounted ONLY with /app/data/tasks/<id>:/workspace:rw and connected ONLY to
+# the per-task internal network artex-task-<id>.
+FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS wrap-build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY cmd/artex-exec-wrap/ ./cmd/artex-exec-wrap/
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
+
+FROM debian:bookworm-slim
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \
+      nmap openssh-client perl python3 procps; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd -g 10001 exec; \
+    useradd -u 10001 -g 10001 -d /home/exec -m -s /bin/bash exec; \
+    mkdir -p /workspace /home/exec; \
+    chown -R 10001:10001 /workspace /home/exec; \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+
+# --- Pentest tools, ported from old stack /opt/ARTEX/Dockerfile (2026-12-04) ---
+# apt batch 1: sqlmap / hydra / gobuster / whatweb / smbclient + nikto (GitHub
+# clone: nikto is NOT in Debian bookworm) + rockyou wordlist.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      sqlmap hydra gobuster whatweb smbclient libnet-ssleay-perl \
+      unzip python3-pip whois; \
+    rm -rf /var/lib/apt/lists/*; \
+    git clone --depth 1 https://github.com/sullo/nikto /opt/nikto; \
+    ln -s /opt/nikto/program/nikto.pl /usr/local/bin/nikto; \
+    mkdir -p /usr/share/wordlists; \
+    curl -fsSL https://github.com/danielmiessler/SecLists/raw/master/Passwords/Leaked-Databases/rockyou.txt.tar.gz -o /tmp/rockyou.tar.gz; \
+    tar -xzf /tmp/rockyou.tar.gz -C /usr/share/wordlists; \
+    rm -f /tmp/rockyou.tar.gz
+# rockyou.txt extracts mode 600 owned by uid 1000; the worker runs as
+# uid 10001, so make it world-readable (old stack ran as root and never hit this).
+RUN chmod 644 /usr/share/wordlists/rockyou.txt
+# apt batch 2 + pip + git clones: masscan/john/hashcat/7z/innoextract,
+# impacket + enum4linux-ng, exploitdb + searchsploit, nuclei/ffuf/subfinder/
+# httpx (GitHub release binaries via API latest, same as old recipe).
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      masscan john hashcat p7zip-full innoextract libxml-writer-perl \
+      samba-common-bin; \
+    rm -rf /var/lib/apt/lists/*; \
+    python3 -m pip install --break-system-packages --no-cache-dir impacket ldap3 PyYAML; \
+    git clone --depth 1 https://gitlab.com/exploit-database/exploitdb.git /opt/exploitdb; \
+    ln -s /opt/exploitdb/searchsploit /usr/local/bin/searchsploit; \
+    git clone --depth 1 https://github.com/ciscoCXSecurity/enum4linux-ng.git /opt/enum4linux-ng; \
+    chmod +x /opt/enum4linux-ng/enum4linux-ng.py; \
+    ln -s /opt/enum4linux-ng/enum4linux-ng.py /usr/local/bin/enum4linux-ng; \
+    for spec in "ffuf/ffuf:ffuf:tar.gz" "projectdiscovery/nuclei:nuclei:zip" "projectdiscovery/subfinder:subfinder:zip" "projectdiscovery/httpx:httpx:zip"; do \
+      repo="${spec%%:*}"; rest="${spec#*:}"; tool="${rest%%:*}"; ext="${rest##*:}"; \
+      tag=$(curl -fsSL https://api.github.com/repos/$repo/releases/latest | jq -r .tag_name); \
+      ver="${tag#v}"; \
+      curl -fsSL https://github.com/$repo/releases/download/$tag/${tool}_${ver}_linux_amd64.${ext} -o /tmp/${tool}.${ext}; \
+      if [ "$ext" = "zip" ]; then unzip -o /tmp/${tool}.zip -d /usr/local/bin ${tool}; else tar -xzf /tmp/${tool}.tar.gz -C /usr/local/bin ${tool}; fi; \
+      rm -f /tmp/${tool}.${ext}; \
+    done
+
+COPY --from=wrap-build /out/artex-exec-wrap /usr/local/bin/artex-exec-wrap
+RUN chmod 0755 /usr/local/bin/artex-exec-wrap
+
+USER 10001:10001
+WORKDIR /workspace
+ENV HOME=/home/exec \
+    LANG=C.UTF-8 \
+    TERM=xterm
+CMD ["sleep", "infinity"]

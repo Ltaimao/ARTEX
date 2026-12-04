@@ -2,8 +2,8 @@ package server
 
 import (
 	"fmt"
-	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -36,7 +36,7 @@ func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req assetInterceptRuleReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -63,7 +63,7 @@ func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req assetInterceptRuleReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -109,7 +109,7 @@ func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -129,28 +129,43 @@ type assetInterceptRuleReq struct {
 	Note    string `json:"note"`
 }
 
-// validateAssetInterceptRuleReq normalizes and validates a rule. It trims the
-// pattern and, for the strictly-formatted kinds (exact_ip / cidr), rejects
-// malformed values; fuzzy kinds and domain/url patterns are left as free text
-// (the enforcement layer decides how to interpret them).
+// validateAssetInterceptRuleReq normalizes and validates a rule. Patterns are
+// trimmed and canonicalized to the spelling the enforcement layer compares
+// against, so an equivalent variant cannot be stored and later fail to match a
+// canonical target: domains are lower-cased, lose one trailing dot and are
+// IDNA-mapped; IPs are unmapped/zone-stripped; CIDRs are masked. Malformed
+// exact_ip/cidr values are rejected. URL patterns stay free text.
 func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
 	req.Pattern = strings.TrimSpace(req.Pattern)
 	if req.Pattern == "" {
-		return fmt.Errorf("pattern 不能为空")
+		return fmt.Errorf("pattern cannot be empty")
 	}
 	switch req.Kind {
-	case "exact_domain", "exact_url", "fuzzy_domain", "fuzzy_ip", "fuzzy_url":
-		// free-form, no format check
+	case "exact_domain", "fuzzy_domain":
+		d := db.CanonicalInterceptDomain(req.Pattern)
+		if d == "" {
+			return fmt.Errorf("%s is not a valid domain: %s", req.Kind, req.Pattern)
+		}
+		req.Pattern = d
 	case "exact_ip":
-		if net.ParseIP(req.Pattern) == nil {
-			return fmt.Errorf("exact_ip 不是有效 IP 地址：%s", req.Pattern)
+		ip, ok := db.CanonicalInterceptIP(req.Pattern)
+		if !ok {
+			return fmt.Errorf("exact_ip is not a valid IP address: %s", req.Pattern)
 		}
+		req.Pattern = ip
+	case "fuzzy_ip":
+		// A substring of an IP literal: case-insensitive like the matcher.
+		req.Pattern = strings.ToLower(req.Pattern)
 	case "cidr":
-		if _, _, err := net.ParseCIDR(req.Pattern); err != nil {
-			return fmt.Errorf("cidr 不是有效网段（形如 192.168.0.0/16）：%s", req.Pattern)
+		p, err := netip.ParsePrefix(req.Pattern)
+		if err != nil {
+			return fmt.Errorf("cidr is not a valid network (e.g. 192.168.0.0/16): %s", req.Pattern)
 		}
+		req.Pattern = p.Masked().String()
+	case "exact_url", "fuzzy_url":
+		// free-form, no format check
 	default:
-		return fmt.Errorf("kind 无效：%s", req.Kind)
+		return fmt.Errorf("invalid kind: %s", req.Kind)
 	}
 	return nil
 }

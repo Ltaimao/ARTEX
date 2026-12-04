@@ -1,0 +1,7 @@
+# De-branded panel image: BaaRai ARTEX v0.7.1 base (pinned tool/runtime layers
+# reproduced verbatim) with only /app/artex replaced by the binary rebuilt from
+# the de-branded source (web + Go stages of the upstream Dockerfile).
+# Labels title/description neutralised; source/revision/version kept as provenance.
+FROM ghcr.io/baarai/artex:0.7.1
+COPY artex-debranded /app/artex
+LABEL org.opencontainers.image.title="Autonomous Penetration Testing Console"       org.opencontainers.image.description="Autonomous penetration testing console (de-branded build, AGPL-3.0)."

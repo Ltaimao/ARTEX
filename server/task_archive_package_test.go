@@ -4,13 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"encoding/json"
-	"log"
-	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/klauspost/compress/zstd"
 )
@@ -19,11 +17,19 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	dataDir := t.TempDir()
 	taskID := "42"
 	explorationID := int64(73)
-	taskFile := filepath.Join(dataDir, "tasks", taskID, "uploads", "evidence.txt")
+	// The task directory packs whole: the main agent's run directory and a worker's.
+	taskFile := filepath.Join(dataDir, "tasks", taskID, "main", "uploads", "evidence.txt")
+	workerFile := filepath.Join(dataDir, "tasks", taskID, "i7", "notes.txt")
+	// The task's command-output spills are packed with it, and those of another task stay.
+	spillFile := filepath.Join(agent.TaskSpillDir(dataDir, taskID), "output-1-1.txt")
+	unrelatedSpill := filepath.Join(agent.TaskSpillDir(dataDir, "43"), "output-1-2.txt")
 	transcriptFile := filepath.Join(dataDir, "transcripts", "exp73-worker-1.jsonl")
 	unrelatedTranscript := filepath.Join(dataDir, "transcripts", "exp74-worker-1.jsonl")
 	for path, body := range map[string]string{
 		taskFile:            "task evidence",
+		workerFile:          "worker notes",
+		spillFile:           "spilled output",
+		unrelatedSpill:      "leave me hot",
 		transcriptFile:      "transcript",
 		unrelatedTranscript: "leave me hot",
 	} {
@@ -39,8 +45,13 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(taskFile); !os.IsNotExist(err) {
-		t.Fatalf("task file still hot after staging: %v", err)
+	for _, path := range []string{taskFile, workerFile, spillFile, filepath.Dir(spillFile)} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("task file %s still hot after staging: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(unrelatedSpill); err != nil {
+		t.Fatalf("the spill of another task was staged: %v", err)
 	}
 	if _, err := os.Stat(transcriptFile); !os.IsNotExist(err) {
 		t.Fatalf("task transcript still hot after staging: %v", err)
@@ -79,14 +90,20 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(extracted, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))); err != nil || !bytes.Equal(got, streamBody) {
 		t.Fatalf("streamed LLM archive payload=%q err=%v", got, err)
 	}
-	installed, err := installTaskArchiveFiles(dataDir, extracted, taskID, 1)
+	// The package holds the run directories under files/tasks/<id>/.
+	for _, rel := range []string{filepath.Join("main", "uploads", "evidence.txt"), filepath.Join("i7", "notes.txt")} {
+		if _, err := os.Stat(filepath.Join(extracted, "files", "tasks", taskID, rel)); err != nil {
+			t.Fatalf("package entry files/tasks/%s/%s: %v", taskID, rel, err)
+		}
+	}
+	installed, err := installTaskArchiveFiles(dataDir, extracted, taskID, 1, ExecPrivilege{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := installed.commit(); err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]string{taskFile: "task evidence", transcriptFile: "transcript"} {
+	for path, want := range map[string]string{taskFile: "task evidence", workerFile: "worker notes", spillFile: "spilled output", transcriptFile: "transcript"} {
 		got, err := os.ReadFile(path)
 		if err != nil || string(got) != want {
 			t.Fatalf("restored %s = %q, %v; want %q", path, got, err, want)
@@ -107,7 +124,7 @@ func TestTaskArchivePackageSkipsSymlink(t *testing.T) {
 	if err := os.WriteFile(regular, []byte("keep me"), archiveFileMode); err != nil {
 		t.Fatal(err)
 	}
-	// 工作目录里出现的符号链接应被跳过，而不是让整个归档失败。
+	// A symlink appearing in the working directory should be skipped instead of failing the whole archive.
 	if err := os.Symlink(regular, filepath.Join(payload, "link.txt")); err != nil {
 		t.Skipf("symlink unsupported on this platform: %v", err)
 	}
@@ -130,98 +147,9 @@ func TestTaskArchivePackageSkipsSymlink(t *testing.T) {
 	}
 }
 
-func TestTaskArchivePackageSkipsUnixSocket(t *testing.T) {
-	// Unix domain socket paths are capped around 104 bytes on macOS / 108 on Linux,
-	// so prefer a short temp directory under /tmp when available.
-	tempBase := ""
-	if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
-		tempBase = "/tmp"
-	}
-	dataDir, err := os.MkdirTemp(tempBase, "artex-sock-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dataDir) })
-
-	taskID := "42"
-	explorationID := int64(73)
-	regularFile := filepath.Join(dataDir, "tasks", taskID, "uploads", "evidence.txt")
-	if err := os.MkdirAll(filepath.Dir(regularFile), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(regularFile, []byte("task evidence"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	socketPath := filepath.Join(dataDir, "tasks", taskID, "run", "agent.sock")
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("unix", socketPath)
-	if err != nil {
-		t.Skipf("unix domain socket unsupported in this environment: %v", err)
-	}
-	if unixLn, ok := ln.(*net.UnixListener); ok {
-		unixLn.SetUnlinkOnClose(false)
-	}
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	sockInfo, err := os.Lstat(socketPath)
-	if err != nil || sockInfo.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("expected unix socket at %s, info=%v err=%v", socketPath, sockInfo, err)
-	}
-
-	stage, err := stageTaskArchiveFiles(dataDir, 2, taskID, explorationID)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var logBuf bytes.Buffer
-	prevOut := log.Writer()
-	log.SetOutput(&logBuf)
-	t.Cleanup(func() { log.SetOutput(prevOut) })
-
-	archivePath := taskArchivePath(dataDir, 2, taskID)
-	snapshot := &pgdb.TaskArchiveSnapshot{
-		FormatVersion: pgdb.TaskArchiveFormatVersion,
-		TaskID:        42,
-		ExplorationID: explorationID,
-	}
-	_, _, checksum, err := writeTaskArchivePackage(archivePath, stage.payload, snapshot)
-	if err != nil {
-		t.Fatalf("archive should skip unix socket, not fail: %v", err)
-	}
-	if err := stage.commit(); err != nil {
-		t.Fatal(err)
-	}
-	wantLoggedRel := "files/tasks/42/run/agent.sock"
-	if !strings.Contains(logBuf.String(), wantLoggedRel) {
-		t.Fatalf("expected skipped socket relative path %q in logs, got %q", wantLoggedRel, logBuf.String())
-	}
-
-	extracted := filepath.Join(dataDir, "restore")
-	if err := extractTaskArchivePackage(archivePath, checksum, extracted); err != nil {
-		t.Fatal(err)
-	}
-	installed, err := installTaskArchiveFiles(dataDir, extracted, taskID, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := installed.commit(); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(regularFile); err != nil || string(got) != "task evidence" {
-		t.Fatalf("regular file not restored: got=%q err=%v", got, err)
-	}
-	if _, err := os.Lstat(socketPath); !os.IsNotExist(err) {
-		t.Fatalf("unix socket should have been skipped, but %s exists: %v", socketPath, err)
-	}
-}
-
 func TestTaskArchiveStageJournalRollsBackInterruptedMoves(t *testing.T) {
 	dataDir := t.TempDir()
-	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	taskFile := filepath.Join(dataDir, "tasks", "42", "main", "evidence.txt")
 	transcriptFile := filepath.Join(dataDir, "transcripts", "exp73-worker.jsonl")
 	for _, path := range []string{taskFile, transcriptFile} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -260,18 +188,18 @@ func TestTaskArchiveStageJournalRollsBackInterruptedMoves(t *testing.T) {
 func TestTaskArchiveRestoreJournalRollsBackInterruptedInstall(t *testing.T) {
 	dataDir := t.TempDir()
 	extracted := filepath.Join(dataDir, "archives", "tasks", ".restore", "11-test")
-	source := filepath.Join(extracted, "files", "tasks", "42", "evidence.txt")
+	source := filepath.Join(extracted, "files", "tasks", "42", "main", "evidence.txt")
 	if err := os.MkdirAll(filepath.Dir(source), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(source, []byte("evidence"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := installTaskArchiveFiles(dataDir, extracted, "42", 11)
+	_, err := installTaskArchiveFiles(dataDir, extracted, "42", 11, ExecPrivilege{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	destination := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	destination := filepath.Join(dataDir, "tasks", "42", "main", "evidence.txt")
 	if _, err := os.Stat(destination); err != nil {
 		t.Fatal(err)
 	}

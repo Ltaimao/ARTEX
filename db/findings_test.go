@@ -11,16 +11,35 @@ import (
 	"time"
 )
 
-// TestDeleteFinding verifies删除漏洞 removes both the findings row and its
-// originating exploration node (kind='finding').
+// TestDeleteFinding verifies that deleting a finding removes both the findings
+// row and its originating exploration node (kind='finding').
+func TestValidFindingReportState(t *testing.T) {
+	for _, s := range []string{
+		FindingReportNone, FindingReportSubmitted, FindingReportAccepted,
+		FindingReportRejected, FindingReportDuplicate,
+	} {
+		if !ValidFindingReportState(s) {
+			t.Fatalf("%q should be valid", s)
+		}
+	}
+	for _, s := range []string{"", "confirmed", "pending", "SUBMITTED", "submitted "} {
+		if ValidFindingReportState(s) {
+			t.Fatalf("%q should be invalid", s)
+		}
+	}
+	if ValidFindingStatus(FindingReportSubmitted) {
+		t.Fatal("submitted must not be a triage status")
+	}
+}
+
 func TestDeleteFinding(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	defer d.Close()
 
-	tk, err := d.CreateTask("删除漏洞测试", "目标", nil, 0, 0)
+	tk, err := d.CreateTask("delete finding test", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +51,7 @@ func TestDeleteFinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fid, err := d.AddFinding(tk.ID, nodeID, "XSS", "反射型 XSS", "high", "summary", "poc", "worker", nil)
+	fid, err := d.AddFinding(tk.ID, nodeID, "XSS", "reflected XSS", "high", "summary", "poc", "worker", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,13 +78,190 @@ func TestDeleteFinding(t *testing.T) {
 	}
 }
 
+func TestSetFindingStatusMirrorsNodePayload(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	defer d.Close()
+
+	tk, err := d.CreateTask("finding status node sync", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tk.ID)
+
+	es := d.Exploration(tk.ExplorationID)
+	nodeID, err := es.AddNode(KindFinding, map[string]any{"summary": "x", "severity": "high"}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, err := d.AddFinding(tk.ID, nodeID, "XSS", "reflected XSS", "high", "summary", "poc", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteFinding(fid)
+
+	n, err := d.SetFindingStatus(fid, FindingFalsePositive)
+	if err != nil || n != 1 {
+		t.Fatalf("SetFindingStatus: n=%d err=%v", n, err)
+	}
+
+	var status, state string
+	var payload []byte
+	if err := d.QueryRow(`SELECT f.status, n.payload, n.state
+		FROM findings f JOIN exploration_nodes n ON n.id=f.node_id
+		WHERE f.id=$1`, fid).Scan(&status, &payload, &state); err != nil {
+		t.Fatal(err)
+	}
+	if status != FindingFalsePositive {
+		t.Fatalf("findings.status=%q", status)
+	}
+	if state != "confirmed" {
+		t.Fatalf("node state changed: %q", state)
+	}
+	var p map[string]any
+	if err := json.Unmarshal(payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p["status"] != FindingFalsePositive {
+		t.Fatalf("payload status=%v payload=%s", p["status"], payload)
+	}
+
+	if _, found, _, err := d.SetFindingStatusWithNotify(context.Background(), fid, FindingConfirmed); err != nil || !found {
+		t.Fatalf("SetFindingStatusWithNotify: found=%v err=%v", found, err)
+	}
+	if err := d.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1`, nodeID).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p["status"] != FindingConfirmed {
+		t.Fatalf("tx path payload status=%v", p["status"])
+	}
+}
+
+func TestFindingReportState(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	tk, err := d.CreateTask("finding report state", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(tk.ID) })
+
+	es := d.Exploration(tk.ExplorationID)
+	nodeID, err := es.AddNode(KindFinding, map[string]any{"summary": "x", "severity": "high"}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, err := d.AddFinding(tk.ID, nodeID, "XSS", "reflected XSS", "high", "summary", "poc", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := d.AddFinding(tk.ID, 0, "XSS", "other", "low", "summary", "poc", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM notification_events WHERE finding_id IN ($1,$2)`, fid, second)
+		_, _ = d.DeleteFinding(fid)
+		_, _ = d.DeleteFinding(second)
+	})
+
+	one, err := d.GetFinding(fid)
+	if err != nil || one == nil || one.ReportState != FindingReportNone {
+		t.Fatalf("new finding report_state: %+v err=%v", one, err)
+	}
+
+	n, err := d.SetFindingReportState(fid, FindingReportSubmitted)
+	if err != nil || n != 1 {
+		t.Fatalf("SetFindingReportState: n=%d err=%v", n, err)
+	}
+	one, _ = d.GetFinding(fid)
+	if one.ReportState != FindingReportSubmitted {
+		t.Fatalf("report_state=%q", one.ReportState)
+	}
+	if one.Status != FindingPending {
+		t.Fatalf("triage status changed: %q", one.Status)
+	}
+
+	var payload []byte
+	if err := d.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1`, nodeID).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	var p map[string]any
+	if err := json.Unmarshal(payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p["report_state"] != FindingReportSubmitted {
+		t.Fatalf("payload report_state=%v", p["report_state"])
+	}
+
+	listed, total, err := d.ListFindingsPage(FindingFilter{TaskID: fmt.Sprintf("%d", tk.ID), ReportState: FindingReportSubmitted}, 1, 20)
+	if err != nil || total != 1 || len(listed) != 1 || listed[0].ID != fid {
+		t.Fatalf("filter submitted: total=%d listed=%d err=%v", total, len(listed), err)
+	}
+
+	st, err := d.FindingStats()
+	if err != nil || st.Submitted < 1 {
+		t.Fatalf("stats submitted undercount: %+v err=%v", st, err)
+	}
+
+	const missingID = int64(999999999)
+	results, err := d.SetFindingReportStates(context.Background(), []int64{fid, second, missingID}, FindingReportAccepted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("want 3 results, got %d", len(results))
+	}
+	if !results[0].Found || !results[0].Changed || results[0].From != FindingReportSubmitted {
+		t.Fatalf("first: %+v", results[0])
+	}
+	if !results[1].Found || !results[1].Changed || results[1].From != FindingReportNone {
+		t.Fatalf("second: %+v", results[1])
+	}
+	if results[2].Found || results[2].Changed {
+		t.Fatalf("missing: %+v", results[2])
+	}
+
+	again, err := d.SetFindingReportStates(context.Background(), []int64{fid}, FindingReportAccepted)
+	if err != nil || len(again) != 1 || again[0].Changed {
+		t.Fatalf("noop batch: %v %v", again, err)
+	}
+
+	var events int
+	if err := d.QueryRow(`SELECT count(*) FROM notification_events WHERE finding_id IN ($1,$2)`, fid, second).Scan(&events); err != nil || events != 0 {
+		t.Fatalf("report_state must not write notification_events: %d (%v)", events, err)
+	}
+
+	one, _ = d.GetFinding(fid)
+	if one.Status != FindingPending {
+		t.Fatalf("bulk report_state mutated triage: %q", one.Status)
+	}
+	if one.ReportState != FindingReportAccepted {
+		t.Fatalf("bulk report_state=%q", one.ReportState)
+	}
+
+	st, err = d.FindingStats()
+	if err != nil || st.Accepted < 2 {
+		t.Fatalf("stats accepted undercount: %+v err=%v", st, err)
+	}
+}
+
 // TestFindingsPageAndStats exercises ListFindingsPage (filter/sort/paging) and
 // FindingStats against the live dev PG. It tags its rows with a unique vulnclass
 // so assertions are isolated from any pre-existing data, and cleans up after.
 func TestFindingsPageAndStats(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	defer d.Close()
 
@@ -80,7 +276,7 @@ func TestFindingsPageAndStats(t *testing.T) {
 	seed := []struct {
 		sev, status, name string
 	}{
-		{"critical", "pending", "严重漏洞标题"},
+		{"critical", "pending", "Critical Vulnerability Title"},
 		{"high", "resolved", ""},
 		{"high", "resolved", ""},
 		{"high", "pending", ""},
@@ -114,8 +310,8 @@ func TestFindingsPageAndStats(t *testing.T) {
 	if p1[0].Severity != "critical" {
 		t.Fatalf("severity sort: want critical first, got %q", p1[0].Severity)
 	}
-	if p1[0].Name != "严重漏洞标题" {
-		t.Fatalf("name round-trip: want 严重漏洞标题, got %q", p1[0].Name)
+	if p1[0].Name != "Critical Vulnerability Title" {
+		t.Fatalf("name round-trip: want Critical Vulnerability Title, got %q", p1[0].Name)
 	}
 	if p1[1].Severity != "high" {
 		t.Fatalf("severity sort: want high second, got %q", p1[1].Severity)
@@ -160,17 +356,20 @@ func TestFindingsPageAndStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if one == nil || one.ID != ids[0] || one.Severity != "critical" || one.Name != "严重漏洞标题" {
+	if one == nil || one.ID != ids[0] || one.Severity != "critical" || one.Name != "Critical Vulnerability Title" {
 		t.Fatalf("GetFinding mismatch: %+v", one)
+	}
+	if one.ReportState != FindingReportNone {
+		t.Fatalf("new finding report_state should be none, got %q", one.ReportState)
 	}
 	if one.Report != "" {
 		t.Fatalf("new finding report should be empty, got %q", one.Report)
 	}
 	// report column round-trips through GetFinding.
-	if _, err := d.Exec(`UPDATE findings SET report=$1 WHERE id=$2`, "# 报告\n正文", ids[0]); err != nil {
+	if _, err := d.Exec(`UPDATE findings SET report=$1 WHERE id=$2`, "# Report\nBody", ids[0]); err != nil {
 		t.Fatal(err)
 	}
-	if one, _ = d.GetFinding(ids[0]); one.Report != "# 报告\n正文" {
+	if one, _ = d.GetFinding(ids[0]); one.Report != "# Report\nBody" {
 		t.Fatalf("report not read back: %q", one.Report)
 	}
 	for _, test := range []struct {
@@ -178,10 +377,10 @@ func TestFindingsPageAndStats(t *testing.T) {
 		query string
 		want  int
 	}{
-		{name: "name", query: "严重漏洞标题", want: 1},
+		{name: "name", query: "Critical Vulnerability Title", want: 1},
 		{name: "summary", query: "summary", want: 6},
 		{name: "evidence", query: "poc", want: 6},
-		{name: "report", query: "正文", want: 1},
+		{name: "report", query: "Body", want: 1},
 		{name: "case insensitive vulnclass", query: strings.ToUpper(vc), want: 6},
 	} {
 		t.Run("query_"+test.name, func(t *testing.T) {
@@ -220,7 +419,7 @@ func TestFindingsPageAndStats(t *testing.T) {
 func TestListFindingsPageUsesStableIDTieBreaker(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	defer d.Close()
 
@@ -268,7 +467,7 @@ func TestListFindingsPageUsesStableIDTieBreaker(t *testing.T) {
 func TestFindingGroupsAndUnassignedPaging(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	defer d.Close()
 
@@ -412,7 +611,7 @@ func TestFindingGroupsAndUnassignedPaging(t *testing.T) {
 func TestAddFindingFollowUpIntent(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	defer d.Close()
 
@@ -439,14 +638,15 @@ func TestAddFindingFollowUpIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer d.DeleteFinding(findingID)
 
-	auditInput := Activity{Worker: "system", Kind: "text", Summary: "人工提交漏洞深入利用意图", Detail: "验证可利用性并形成证据链"}
-	intentID, audit, err := store.AddFindingFollowUpIntent(findingID, findingNodeID, "验证可利用性并形成证据链", auditInput)
+	auditInput := Activity{Worker: "system", Kind: "text", Summary: "Manually submitted vulnerability deep-exploitation intent", Detail: "Verify exploitability and build an evidence chain"}
+	intentID, audit, err := store.AddFindingFollowUpIntent(findingID, findingNodeID, "Verify exploitability and build an evidence chain", auditInput)
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondID, _, err := store.AddFindingFollowUpIntent(findingID, findingNodeID, "从另一条路径深入", Activity{
-		Worker: "system", Kind: "text", Summary: "人工提交漏洞深入利用意图", Detail: "从另一条路径深入",
+	secondID, _, err := store.AddFindingFollowUpIntent(findingID, findingNodeID, "Go deeper via another path", Activity{
+		Worker: "system", Kind: "text", Summary: "Manually submitted vulnerability deep-exploitation intent", Detail: "Go deeper via another path",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -516,225 +716,5 @@ func TestAddFindingFollowUpIntent(t *testing.T) {
 	}
 	if _, _, err := store.AddFindingFollowUpIntent(findingID, findingNodeID, "should fail", auditInput); !errors.Is(err, ErrFindingOriginUnavailable) {
 		t.Fatalf("missing source node: want ErrFindingOriginUnavailable, got %v", err)
-	}
-}
-
-// TestDeleteFindings exercises bulk deletion by explicit ids, by FindingFilter,
-// and atomic rollback on task archive state conflicts.
-func TestDeleteFindings(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer d.Close()
-
-	marker := fmt.Sprintf("__bulk_delete_%d__", time.Now().UnixNano())
-	tk, err := d.CreateTask("批量清理测试", "目标", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM findings WHERE vulnclass=$1`, marker)
-		_ = d.DeleteTask(tk.ID)
-	})
-
-	es := d.Exploration(tk.ExplorationID)
-	node1, err := es.AddNode(KindFinding, map[string]any{"summary": "f1", "severity": "high"}, 5, "confirmed", "worker", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	node2, err := es.AddNode(KindFinding, map[string]any{"summary": "f2", "severity": "low"}, 5, "confirmed", "worker", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keepNode, err := es.AddNode(KindFinding, map[string]any{"summary": "keep", "severity": "medium"}, 5, "confirmed", "worker", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	intentNode, err := es.AddNode(KindIntent, map[string]any{"summary": "intent"}, 5, "open", "worker", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	f1, err := d.AddFinding(tk.ID, node1, marker, "f1", SeverityHigh, "sum1", "poc1", "worker", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f2, err := d.AddFinding(tk.ID, node2, marker, "f2", SeverityLow, "sum2", "poc2", "worker", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fKeep, err := d.AddFinding(tk.ID, keepNode, marker, "keep", SeverityMedium, "sum3", "poc3", "worker", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fOrphan, err := d.AddFinding(0, 0, marker, "orphan", SeverityLow, "orphan-sum", "poc4", "worker", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.SetFindingStatus(f2, FindingFalsePositive); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Delete by explicit ids (with duplicate and missing id).
-	n, err := d.DeleteFindings(context.Background(), FindingFilter{}, []int64{f1, f1, 999999999})
-	if err != nil {
-		t.Fatalf("DeleteFindings(ids): %v", err)
-	}
-	if n != 1 {
-		t.Fatalf("DeleteFindings(ids): want 1, got %d", n)
-	}
-	if got, _ := d.GetFinding(f1); got != nil {
-		t.Fatalf("f1 should be deleted")
-	}
-	var cnt int
-	_ = d.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE id=$1`, node1).Scan(&cnt)
-	if cnt != 0 {
-		t.Fatalf("node1 should be deleted, got %d", cnt)
-	}
-	_ = d.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE id=$1`, intentNode).Scan(&cnt)
-	if cnt != 1 {
-		t.Fatalf("intent node should remain, got %d", cnt)
-	}
-
-	// 2. Delete by FindingFilter (status=false_positive + unique marker).
-	n, err = d.DeleteFindings(context.Background(), FindingFilter{VulnClass: marker, Status: FindingFalsePositive}, nil)
-	if err != nil {
-		t.Fatalf("DeleteFindings(filtered): %v", err)
-	}
-	if n != 1 {
-		t.Fatalf("DeleteFindings(filtered): want 1, got %d", n)
-	}
-	if got, _ := d.GetFinding(f2); got != nil {
-		t.Fatalf("f2 should be deleted")
-	}
-	_ = d.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE id=$1`, node2).Scan(&cnt)
-	if cnt != 0 {
-		t.Fatalf("node2 should be deleted, got %d", cnt)
-	}
-
-	// 3. Delete unassigned historical finding via TaskID=FindingUnassignedTask.
-	n, err = d.DeleteFindings(context.Background(), FindingFilter{VulnClass: marker, TaskID: FindingUnassignedTask}, nil)
-	if err != nil {
-		t.Fatalf("DeleteFindings(unassigned): %v", err)
-	}
-	if n != 1 {
-		t.Fatalf("DeleteFindings(unassigned): want 1, got %d", n)
-	}
-	if got, _ := d.GetFinding(fOrphan); got != nil {
-		t.Fatalf("fOrphan should be deleted")
-	}
-
-	// fKeep must remain untouched.
-	if got, _ := d.GetFinding(fKeep); got == nil {
-		t.Fatalf("fKeep should remain")
-	}
-
-	// 4. Task in archive/soft-deleted state must fail atomically with ErrTaskArchiveState.
-	if _, err := d.Exec(`UPDATE tasks SET deleted_at=now() WHERE id=$1`, tk.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.DeleteFindings(context.Background(), FindingFilter{}, []int64{fKeep}); !errors.Is(err, ErrTaskArchiveState) {
-		t.Fatalf("soft-deleted task: want ErrTaskArchiveState, got %v", err)
-	}
-	if got, _ := d.GetFinding(fKeep); got == nil {
-		t.Fatalf("fKeep should survive rolled-back delete")
-	}
-	if _, err := d.Exec(`UPDATE tasks SET deleted_at=NULL WHERE id=$1`, tk.ID); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestFindingRemarkAndManualEdit(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer d.Close()
-
-	vc := fmt.Sprintf("__test_finding_remark_%d__", time.Now().UnixNano())
-	tk, err := d.CreateTask("remark test", "goal", nil, 0, 0)
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM findings WHERE vulnclass=$1`, vc)
-		_ = d.DeleteTask(tk.ID)
-	})
-
-	es := d.Exploration(tk.ExplorationID)
-	nodeID, err := es.AddNode(KindFinding, map[string]any{
-		"vulnclass": vc,
-		"name":      "old title",
-		"severity":  SeverityMedium,
-		"summary":   "old summary",
-		"evidence":  "old proof",
-	}, 5, "confirmed", "tester", nil)
-	if err != nil {
-		t.Fatalf("AddNode: %v", err)
-	}
-	fid, err := d.AddFinding(tk.ID, nodeID, vc, "old title", SeverityMedium, "old summary", "old proof", "tester", nil)
-	if err != nil {
-		t.Fatalf("AddFinding: %v", err)
-	}
-
-	if n, err := d.SetFindingRemark(fid, "  已人工复核，需要内网 Cookie  "); err != nil || n != 1 {
-		t.Fatalf("SetFindingRemark: n=%d err=%v", n, err)
-	}
-	if n, err := d.SetFindingSummary(fid, "updated summary"); err != nil || n != 1 {
-		t.Fatalf("SetFindingSummary: n=%d err=%v", n, err)
-	}
-	if n, err := d.SetFindingEvidence(fid, "GET /admin HTTP/1.1"); err != nil || n != 1 {
-		t.Fatalf("SetFindingEvidence: n=%d err=%v", n, err)
-	}
-	if n, err := d.SetFindingReport(fid, "## 手工报告\n已确认"); err != nil || n != 1 {
-		t.Fatalf("SetFindingReport: n=%d err=%v", n, err)
-	}
-
-	got, err := d.GetFinding(fid)
-	if err != nil || got == nil {
-		t.Fatalf("GetFinding: got=%+v err=%v", got, err)
-	}
-	if got.Remark != "已人工复核，需要内网 Cookie" || got.Summary != "updated summary" || got.Evidence != "GET /admin HTTP/1.1" || got.Report != "## 手工报告\n已确认" {
-		t.Fatalf("unexpected updated finding: %+v", got)
-	}
-
-	// Search must match remark.
-	matches, total, err := d.ListFindingsPage(FindingFilter{VulnClass: vc, Query: "内网 Cookie"}, 1, 20)
-	if err != nil || total != 1 || len(matches) != 1 || matches[0].ID != fid || matches[0].Remark != got.Remark {
-		t.Fatalf("search by remark failed: matches=%+v total=%d err=%v", matches, total, err)
-	}
-
-	// Per-task metadata must expose remark and updated evidence.
-	meta, err := d.FindingMetaByNodeID(tk.ID)
-	if err != nil {
-		t.Fatalf("FindingMetaByNodeID: %v", err)
-	}
-	if m := meta[nodeID]; m.Remark != got.Remark || m.Evidence != "GET /admin HTTP/1.1" {
-		t.Fatalf("FindingMetaByNodeID mismatch: %+v", m)
-	}
-
-	// Over-limit remark must be rejected without modifying stored value.
-	tooLong := strings.Repeat("备", MaxFindingRemarkRunes+1)
-	if _, err := d.SetFindingRemark(fid, tooLong); err == nil {
-		t.Fatal("expected over-limit remark to fail")
-	}
-	afterErr, _ := d.GetFinding(fid)
-	if afterErr.Remark != got.Remark {
-		t.Fatalf("remark mutated on error: %q", afterErr.Remark)
-	}
-
-	// Clearing remark to empty string must succeed.
-	if n, err := d.SetFindingRemark(fid, "   "); err != nil || n != 1 {
-		t.Fatalf("clear remark: n=%d err=%v", n, err)
-	}
-	cleared, _ := d.GetFinding(fid)
-	if cleared.Remark != "" {
-		t.Fatalf("expected empty remark, got %q", cleared.Remark)
-	}
-
-	// Unknown IDs return 0 affected rows.
-	if n, err := d.SetFindingRemark(-1, "x"); err != nil || n != 0 {
-		t.Fatalf("SetFindingRemark(-1): n=%d err=%v", n, err)
 	}
 }

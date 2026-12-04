@@ -1,4 +1,5 @@
 "use client";
+
 import * as React from "react";
 
 import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
@@ -14,7 +15,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { useUITranslation } from "@/i18n/use-ui-translation";
+import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { Agent, MCPServer, MCPTool } from "@/lib/types";
 
@@ -27,6 +28,7 @@ type FormState = {
   url: string;
   env: string;
   insecure: boolean;
+  timeoutSeconds: string;
 };
 const emptyForm: FormState = {
   name: "",
@@ -36,11 +38,10 @@ const emptyForm: FormState = {
   url: "",
   env: "",
   insecure: false,
+  timeoutSeconds: "",
 };
 
 export default function MCPPage() {
-  const { ui } = useUITranslation();
-
   const [servers, setServers] = React.useState<MCPServer[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [visibility, setVisibility] = React.useState<Record<number, string[]>>({});
@@ -58,19 +59,19 @@ export default function MCPPage() {
     api
       .agents()
       .then(setAgents)
-      .catch(() => {});
+      .catch((error) => console.error("Failed to load agents for MCP server visibility:", error));
     api
       .mcpServers()
       .then((ss) => {
         setServers(ss);
-        ss.forEach((s) =>
-          api
+        ss.forEach((s) => {
+          void api
             .resourceVisibility("mcp", s.id)
             .then((ids) => setVisibility((v) => ({ ...v, [s.id]: ids })))
-            .catch(() => {}),
-        );
+            .catch((error) => console.error(`Failed to load visibility for MCP server ${s.id}:`, error));
+        });
       })
-      .catch(() => {});
+      .catch((error) => console.error("Failed to load MCP servers:", error));
   }, []);
   React.useEffect(() => {
     load();
@@ -117,10 +118,11 @@ export default function MCPPage() {
       url: s.url ?? "",
       env: envToText(s.env),
       insecure: s.insecure ?? false,
+      timeoutSeconds: s.timeout_seconds ? String(s.timeout_seconds) : "",
     });
     setTab("config");
     setOpen(true);
-    loadTools(s.id);
+    void loadTools(s.id);
   }
 
   async function loadTools(id: number) {
@@ -136,15 +138,15 @@ export default function MCPPage() {
 
   async function saveForm() {
     if (!form.name.trim()) {
-      toast.error(ui("screen.fbc79033bfa23d"));
+      toast.error(t("Please fill in the name"));
       return;
     }
     if (form.transport === "stdio" && !form.command.trim()) {
-      toast.error(ui("screen.6e9a1a549d159a"));
+      toast.error(t("Please fill in the command"));
       return;
     }
     if (form.transport !== "stdio" && !form.url.trim()) {
-      toast.error(ui("screen.fb19ca44a607a5"));
+      toast.error(t("Please fill in the remote URL"));
       return;
     }
     setSaving(true);
@@ -156,8 +158,11 @@ export default function MCPPage() {
               url: form.url.trim(),
               command: "",
               args: [] as string[],
-              env: parseEnv(form.env), // 远程模式下 env 即请求头
+              env: parseEnv(form.env), // in remote mode env holds request headers
               insecure: form.insecure,
+              ...(Number.isFinite(Number(form.timeoutSeconds)) && Number(form.timeoutSeconds) > 0
+                ? { timeout_seconds: Number(form.timeoutSeconds) }
+                : {}),
             }
           : {
               transport: "stdio" as const,
@@ -172,11 +177,11 @@ export default function MCPPage() {
         enabled: editing ? editing.enabled : true,
         ...base,
       });
-      toast.success(editing ? ui("screen.1bd91a7d0c53c9") : ui("screen.53b36687882f85"));
+      toast.success(editing ? t("Saved") : t("MCP server added"));
       if (!editing) setOpen(false);
       load();
     } catch (e) {
-      toast.error(ui("screen.6ade7baf8737c0") + (e as Error).message);
+      toast.error(t("Save failed: {error}", { error: (e as Error).message }));
     } finally {
       setSaving(false);
     }
@@ -186,12 +191,12 @@ export default function MCPPage() {
     if (!editing) return;
     setRefreshing(true);
     try {
-      const t = await api.refreshMcpServer(editing.id);
-      setTools(t);
-      toast.success(ui("screen.536acc520167f3", { v0: t.length }));
+      const found = await api.refreshMcpServer(editing.id);
+      setTools(found);
+      toast.success(t("Found {count} tools", { count: found.length }));
       load();
     } catch (e) {
-      toast.error(ui("screen.0c57a1d38e6afa") + (e as Error).message);
+      toast.error(t("Refresh failed: {error}", { error: (e as Error).message }));
     } finally {
       setRefreshing(false);
     }
@@ -200,11 +205,11 @@ export default function MCPPage() {
   async function removeServer(s: MCPServer) {
     try {
       await api.deleteMcpServer(s.id);
-      toast.success(ui("screen.e196bc4beeeaad", { v0: s.name }));
+      toast.success(t("Deleted: {name}", { name: s.name }));
       setOpen(false);
       load();
     } catch (e) {
-      toast.error(ui("screen.0580fcee37e020") + (e as Error).message);
+      toast.error(t("Delete failed: {error}", { error: (e as Error).message }));
     }
   }
 
@@ -213,7 +218,7 @@ export default function MCPPage() {
       await api.saveMcpServer({ ...s, enabled: !s.enabled });
       load();
     } catch (e) {
-      toast.error(ui("screen.37cdfdb143a7a8") + (e as Error).message);
+      toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
     }
   }
 
@@ -222,14 +227,13 @@ export default function MCPPage() {
     try {
       await api.toggleVisibility(agentId, "mcp", serverId, !on);
       toast.success(
-        ui("screen.3c3fed693f6db5", {
-          v0: on ? ui("screen.2cd0f3be8738a8") : ui("screen.2e87bd556c124f"),
-          v1: agentName,
-        }),
+        on
+          ? t('Revoked visibility from "{agent}"', { agent: agentName })
+          : t('Granted visibility to "{agent}"', { agent: agentName }),
       );
       load();
     } catch (e) {
-      toast.error(ui("screen.37cdfdb143a7a8") + (e as Error).message);
+      toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
     }
   }
 
@@ -237,33 +241,33 @@ export default function MCPPage() {
     return (
       <div className="grid gap-4 py-4">
         <div className="grid gap-2">
-          <Label>{ui("screen.84dada05d8d523")}</Label>
+          <Label>{t("Transport")}</Label>
           <div className="flex gap-2">
             <Button
               type="button"
               variant={form.transport === "stdio" ? "default" : "outline"}
               onClick={() => setF({ transport: "stdio" })}
             >
-              {ui("screen.45b3199c421835")}
+              {t("stdio (local)")}
             </Button>
             <Button
               type="button"
               variant={form.transport === "http" ? "default" : "outline"}
               onClick={() => setF({ transport: "http" })}
             >
-              {ui("screen.3bdf0ff38a5f12")}
+              {t("http (remote)")}
             </Button>
             <Button
               type="button"
               variant={form.transport === "sse" ? "default" : "outline"}
               onClick={() => setF({ transport: "sse" })}
             >
-              {ui("screen.f70349dee545aa")}
+              {t("sse (legacy)")}
             </Button>
           </div>
         </div>
         <div className="grid gap-2">
-          <Label htmlFor="m-name">{ui("screen.d44e9b3d3b31d3")}</Label>
+          <Label htmlFor="m-name">{t("Name")}</Label>
           <Input
             id="m-name"
             placeholder="filesystem"
@@ -274,7 +278,7 @@ export default function MCPPage() {
         {form.transport === "stdio" ? (
           <>
             <div className="grid gap-2">
-              <Label htmlFor="m-cmd">{ui("screen.928f87d4507bf9")}</Label>
+              <Label htmlFor="m-cmd">{t("Command")}</Label>
               <Input
                 id="m-cmd"
                 className="font-mono"
@@ -284,7 +288,7 @@ export default function MCPPage() {
               />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="m-args">{ui("screen.f99517115abfc7")}</Label>
+              <Label htmlFor="m-args">{t("Arguments (space-separated)")}</Label>
               <Input
                 id="m-args"
                 className="font-mono"
@@ -296,7 +300,7 @@ export default function MCPPage() {
           </>
         ) : (
           <div className="grid gap-2">
-            <Label htmlFor="m-url">{ui("screen.63340f3743eeeb")}</Label>
+            <Label htmlFor="m-url">{t("Remote URL")}</Label>
             <Input
               id="m-url"
               className="font-mono"
@@ -304,15 +308,30 @@ export default function MCPPage() {
               value={form.url}
               onChange={(e) => setF({ url: e.target.value })}
             />
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={form.insecure} onCheckedChange={(v) => setF({ insecure: v === true })} />
-              {ui("screen.5938afb19912b5")}
-            </label>
+            <div className="flex items-center gap-2 text-sm">
+              <Checkbox
+                aria-label={t("Skip TLS certificate verification (self-signed certs)")}
+                checked={form.insecure}
+                onCheckedChange={(v) => setF({ insecure: v === true })}
+              />
+              {t("Skip TLS certificate verification (self-signed certs)")}
+            </div>
+            <Label htmlFor="m-timeout">{t("Request timeout (seconds, default 120)")}</Label>
+            <Input
+              id="m-timeout"
+              type="number"
+              min={5}
+              placeholder="120"
+              value={form.timeoutSeconds}
+              onChange={(e) => setF({ timeoutSeconds: e.target.value })}
+            />
           </div>
         )}
         <div className="grid gap-2">
           <Label htmlFor="m-env">
-            {form.transport !== "stdio" ? ui("screen.1b79247a56f3a5") : ui("screen.4c47bd79cb47ae")}
+            {form.transport !== "stdio"
+              ? t("Request headers (one KEY=VALUE per line, e.g. Authorization=Bearer xxx)")
+              : t("Environment variables (one KEY=VALUE per line)")}
           </Label>
           <Textarea
             id="m-env"
@@ -330,24 +349,22 @@ export default function MCPPage() {
     return (
       <div className="flex flex-col gap-3 py-4">
         <div className="flex items-center justify-between">
-          <span className="text-muted-foreground text-sm">
-            {tools.length} {ui("screen.e43b2a10830f3e")}
-          </span>
+          <span className="text-muted-foreground text-sm">{t("{count} tools", { count: tools.length })}</span>
           <Button size="sm" variant="outline" disabled={refreshing} onClick={refreshTools}>
-            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> {ui("screen.aee88743413144")}
+            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> {t("Refresh")}
           </Button>
         </div>
         {toolsLoading ? (
-          <p className="text-muted-foreground text-sm">{ui("screen.4927a53bcc886a")}</p>
+          <p className="text-muted-foreground text-sm">{t("Loading…")}</p>
         ) : tools.length === 0 ? (
-          <p className="text-muted-foreground text-sm">{ui("screen.f8ed21a54f39ec")}</p>
+          <p className="text-muted-foreground text-sm">{t("No tools discovered yet; click refresh to fetch again.")}</p>
         ) : (
           <div className="flex flex-col divide-y">
-            {tools.map((t) => (
-              <div key={t.name} className="py-2.5">
-                <code className="font-mono text-sm">{t.name}</code>
-                {t.description && (
-                  <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">{t.description}</p>
+            {tools.map((tool) => (
+              <div key={tool.name} className="py-2.5">
+                <code className="font-mono text-sm">{tool.name}</code>
+                {tool.description && (
+                  <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">{tool.description}</p>
                 )}
               </div>
             ))}
@@ -361,7 +378,7 @@ export default function MCPPage() {
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">MCP</h1>
-        <p className="text-muted-foreground text-sm">{ui("screen.87d38b3a8308a7")}</p>
+        <p className="text-muted-foreground text-sm">{t("External MCP tool servers · visibility granted per agent")}</p>
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -371,34 +388,49 @@ export default function MCPPage() {
           className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[116px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
         >
           <PlusIcon className="size-6" />
-          <span className="text-sm">{ui("screen.c7121fa89693b0")}</span>
+          <span className="text-sm">{t("Add MCP")}</span>
         </button>
 
         {servers.map((s) => (
           <Card
             key={s.id}
-            onClick={() => openEdit(s)}
+            onClick={(e) => {
+              if (e.target instanceof Element && e.target.closest("[data-card-click-ignore]")) return;
+              openEdit(s);
+            }}
             className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
           >
             <CardHeader>
               <div className="flex items-center gap-2">
                 <ServerIcon className="text-muted-foreground size-4 shrink-0" />
                 <CardTitle className="truncate text-base">{s.name}</CardTitle>
-                <Badge variant="outline" className="uppercase">
+                <Badge variant="outline" className="uppercase" lang="en">
                   {s.transport}
                 </Badge>
-                <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                  <Switch
-                    checked={s.enabled}
-                    onCheckedChange={() => toggleEnabled(s)}
-                    aria-label={ui("screen.f4f0ead1116b5b")}
-                  />
-                  <Button
-                    size="icon"
-                    variant="outline"
-                    aria-label={ui("screen.2f9daa828907b9")}
-                    onClick={() => removeServer(s)}
+                {s.last_connect_ok === false ? (
+                  <Badge
+                    variant="destructive"
+                    className="max-w-55 truncate font-normal"
+                    title={s.last_connect_err ?? t("connect failed")}
                   >
+                    {t("down: {error}", {
+                      error: s.last_connect_err ? s.last_connect_err.slice(0, 60) : t("connect failed"),
+                    })}
+                  </Badge>
+                ) : s.last_connect_ok === true ? (
+                  <Badge variant="secondary" className="font-normal">
+                    {t("ok {time}", {
+                      time: s.last_connect_at ? new Date(s.last_connect_at).toLocaleTimeString(intlLocale) : "",
+                    })}
+                  </Badge>
+                ) : (
+                  <Badge variant="outline" className="text-muted-foreground font-normal">
+                    {t("not connected yet")}
+                  </Badge>
+                )}
+                <div className="ml-auto flex items-center gap-2" data-card-click-ignore>
+                  <Switch checked={s.enabled} onCheckedChange={() => toggleEnabled(s)} aria-label={t("Enable")} />
+                  <Button size="icon" variant="outline" aria-label={t("Delete")} onClick={() => removeServer(s)}>
                     <Trash2Icon className="text-destructive" />
                   </Button>
                 </div>
@@ -407,20 +439,21 @@ export default function MCPPage() {
             <CardContent className="grid gap-3">
               <p className="text-muted-foreground text-sm">
                 {s.tools && s.tools.length > 0
-                  ? ui("screen.0092721f98c2ec", { v0: s.tools.length })
-                  : ui("screen.46c990b44f62f8")}
+                  ? t("{count} tools", { count: s.tools.length })
+                  : t("No tools discovered yet")}
               </p>
-              <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
-                <span className="text-muted-foreground text-xs">{ui("screen.6d6c9bd4c4498a")}</span>
+              <div className="grid gap-2" data-card-click-ignore>
+                <span className="text-muted-foreground text-xs">{t("Visibility (granted per agent)")}</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">
                   {agents.map((a) => (
-                    <label key={a.key} className="flex items-center gap-2 text-sm">
+                    <div key={a.key} className="flex items-center gap-2 text-sm">
                       <Checkbox
+                        aria-label={a.name}
                         checked={(visibility[s.id] ?? []).includes(a.id)}
                         onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
                       />
                       {a.name}
-                    </label>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -432,8 +465,8 @@ export default function MCPPage() {
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent side="right" className="w-full data-[side=right]:sm:max-w-lg">
           <SheetHeader>
-            <SheetTitle>{editing ? editing.name : ui("screen.c52661984f930a")}</SheetTitle>
-            <SheetDescription>{ui("screen.797024aa7a9b52")}</SheetDescription>
+            <SheetTitle>{editing ? editing.name : t("Add MCP server")}</SheetTitle>
+            <SheetDescription>{t("stdio (local process) or http (remote Streamable HTTP)")}</SheetDescription>
           </SheetHeader>
 
           {editing ? (
@@ -443,17 +476,16 @@ export default function MCPPage() {
               className="flex min-h-0 flex-1 flex-col px-4"
             >
               <TabsList>
-                <TabsTrigger value="config">{ui("screen.148d195e21b05d")}</TabsTrigger>
+                <TabsTrigger value="config">{t("Config")}</TabsTrigger>
                 <TabsTrigger value="tools">
-                  {ui("screen.415dd9f106a567")}
-                  {tools.length ? `（${tools.length}）` : ""}
+                  {tools.length ? t("Tools ({count})", { count: tools.length }) : t("Tools")}
                 </TabsTrigger>
               </TabsList>
               <TabsContent value="config" className="min-h-0 flex-1 overflow-y-auto">
                 {renderForm()}
                 <div className="flex gap-2 pt-2 pb-6">
                   <Button onClick={saveForm} disabled={saving}>
-                    {ui("screen.a3030bf8f16dc6")}
+                    {t("Save")}
                   </Button>
                 </div>
               </TabsContent>
@@ -466,7 +498,7 @@ export default function MCPPage() {
               {renderForm()}
               <div className="pt-2 pb-6">
                 <Button onClick={saveForm} disabled={saving}>
-                  <PlusIcon /> {ui("screen.7a8a11ead50742")}
+                  <PlusIcon /> {t("Add")}
                 </Button>
               </div>
             </div>

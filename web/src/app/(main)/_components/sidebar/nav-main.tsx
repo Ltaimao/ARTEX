@@ -1,13 +1,12 @@
 "use client";
 
 import * as React from "react";
+
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { ChevronRight, MailIcon, PlusCircleIcon } from "lucide-react";
-import { api } from "@/lib/api";
+import { ChevronRight } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -29,6 +28,9 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { t } from "@/i18n";
+import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import { cn } from "@/lib/utils";
 import type {
   NavBadge,
@@ -86,7 +88,7 @@ function hasSubItems(item: NavMainItem): item is NavMainParentItem {
 
 export function NavMain({ items }: NavMainProps) {
   const rawPath = usePathname();
-  // 路由段含中文，pathname 可能是百分号编码，解码后再与导航 url 比较，保证高亮命中。
+  // Route segments contain Chinese, so the pathname may be percent-encoded; decode it before comparing against nav urls so highlighting hits.
   const path = (() => {
     try {
       return decodeURIComponent(rawPath);
@@ -161,35 +163,25 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
   );
 }
 
-// InterceptPendingBadge polls /api/intercept/pending/summary every 5 s (while
-// visible) and shows an amber count badge when there are unresolved requests.
+// InterceptPendingBadge polls /api/intercept/pending every 5 s and shows a red
+// count badge when there are unresolved approval requests.
 function InterceptPendingBadge() {
   const [count, setCount] = React.useState(0);
   React.useEffect(() => {
     let live = true;
-    let inFlight = false;
     async function poll() {
-      if (inFlight || document.hidden) return;
-      inFlight = true;
       try {
-        const summary = await api.interceptPendingSummary();
-        if (live) setCount(summary.count);
+        const list = await api.interceptPending();
+        if (live) setCount(list.length);
       } catch {
         /* ignore */
-      } finally {
-        inFlight = false;
       }
     }
     void poll();
-    const t = setInterval(() => void poll(), 5000);
-    const onVisible = () => {
-      if (!document.hidden) void poll();
-    };
-    document.addEventListener("visibilitychange", onVisible);
+    const stopPolling = setVisibleInterval(poll, 5000);
     return () => {
       live = false;
-      clearInterval(t);
-      document.removeEventListener("visibilitychange", onVisible);
+      stopPolling();
     };
   }, []);
   if (count === 0) return null;
@@ -335,7 +327,7 @@ function NavItemBadge({ badge }: { badge?: NavBadge }) {
         badge === "soon" && "border-muted-foreground text-muted-foreground",
       )}
     >
-      {badge}
+      {t(badge)}
     </SidebarMenuBadge>
   );
 }

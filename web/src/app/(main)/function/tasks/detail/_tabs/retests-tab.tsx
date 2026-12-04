@@ -1,10 +1,10 @@
 "use client";
+
 import * as React from "react";
 
 import Link from "next/link";
 
-import { ArrowUpRightIcon, ChevronLeftIcon, ChevronRightIcon, SearchIcon } from "lucide-react";
-import { useTranslation } from "react-i18next";
+import { ArrowUpRightIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { StatusBadge } from "@/components/status-badge";
@@ -12,41 +12,25 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import { SEVERITY_FILTER_OPTIONS } from "@/lib/status";
-import type { Finding, FindingsPage, Severity } from "@/lib/types";
+import type { Finding, FindingsPage } from "@/lib/types";
 
 const PAGE_SIZE = 20;
 
-function findingLabel(finding: Finding, ui: UITranslate) {
-  return finding.name?.trim() || finding.vulnclass.trim() || ui("screen.54b89f90127458");
+function findingLabel(finding: Finding) {
+  return finding.name?.trim() || finding.vulnclass.trim() || t("Uncategorized");
 }
 
 export function RetestsTab({ taskId }: { taskId: string }) {
-  const { ui } = useUITranslation();
-
-  const { t } = useTranslation();
   const [page, setPage] = React.useState(1);
-  const [severity, setSeverity] = React.useState<"all" | Severity>("all");
-  const [search, setSearch] = React.useState("");
-  const [query, setQuery] = React.useState("");
-  const [data, setData] = React.useState<
-    (FindingsPage & { taskId: string; severity: "all" | Severity; query: string }) | null
-  >(null);
+  const [data, setData] = React.useState<FindingsPage | null>(null);
   const [selectedId, setSelectedId] = React.useState("");
   const [error, setError] = React.useState("");
   const [refreshVersion, setRefreshVersion] = React.useState(0);
   const refresh = React.useCallback(() => setRefreshVersion((version) => version + 1), []);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Filter changes restart pagination.
-  React.useEffect(() => {
-    setPage(1);
-  }, [severity, query]);
 
   // Only this task's own findings, including those without graph nodes.
   // Fetch history only for the selection, and wait for each poll to finish.
@@ -55,21 +39,14 @@ export function RetestsTab({ taskId }: { taskId: string }) {
     let timer: ReturnType<typeof setTimeout>;
     async function load() {
       try {
-        const result = await api.findingsPage({
-          task: taskId,
-          page,
-          pageSize: PAGE_SIZE,
-          severity: severity === "all" ? undefined : severity,
-          query: query || undefined,
-          sort: "severity",
-        });
+        const result = await api.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" });
         if (disposed) return;
         const lastPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
         if (page > lastPage) {
           setPage(lastPage);
           return;
         }
-        setData({ ...result, taskId, severity, query });
+        setData(result);
         setSelectedId((current) =>
           result.items.some((finding) => finding.id === current) ? current : (result.items[0]?.id ?? ""),
         );
@@ -86,67 +63,20 @@ export function RetestsTab({ taskId }: { taskId: string }) {
       disposed = true;
       clearTimeout(timer);
     };
-  }, [taskId, page, refreshVersion, severity, query]);
+  }, [taskId, page, refreshVersion]);
 
-  const loaded = data?.page === page && data.taskId === taskId && data.severity === severity && data.query === query;
+  const loaded = data?.page === page;
   const findings = loaded ? data.items : [];
   const selected = findings.find((finding) => finding.id === selectedId);
-  const hasFilters = severity !== "all" || !!query;
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <ToggleGroup
-          type="single"
-          value={severity}
-          onValueChange={(value) => value && setSeverity(value as "all" | Severity)}
-          variant="outline"
-          size="sm"
-          spacing={0}
-        >
-          {SEVERITY_FILTER_OPTIONS.map(([val]) => (
-            <ToggleGroupItem
-              key={val}
-              value={val}
-              aria-label={ui("screen.53d32aa661fad3", {
-                v0: val === "all" ? t("common.all") : t(`status.severity.${val}`),
-              })}
-            >
-              {ui(val === "all" ? "common.all" : `status.severity.${val}`)}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
-        <form
-          className="flex w-full items-center gap-2 sm:w-auto"
-          onSubmit={(event) => {
-            event.preventDefault();
-            setQuery(search.trim());
-          }}
-        >
-          <InputGroup className="flex-1 sm:w-72">
-            <InputGroupInput
-              type="search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder={ui("screen.3e04372feb7849")}
-              aria-label={ui("screen.3e04372feb7849")}
-            />
-            <InputGroupAddon>
-              <SearchIcon aria-hidden="true" />
-            </InputGroupAddon>
-          </InputGroup>
-          <Button type="submit" size="sm" aria-label={ui("screen.44ce7ae909bbb2")}>
-            {ui("screen.44ce7ae909bbb2")}
-          </Button>
-        </form>
-      </div>
       {error ? (
         <Alert variant="destructive">
           <AlertDescription>
-            {ui("screen.cc176eae1bcd7d")}
-            {error}
+            {t("Failed to load task vulnerabilities: {error}", { error })}
             <Button variant="outline" size="sm" onClick={refresh}>
-              {ui("screen.b8784c8dd5636f")}
+              {t("Retry")}
             </Button>
           </AlertDescription>
         </Alert>
@@ -155,10 +85,12 @@ export function RetestsTab({ taskId }: { taskId: string }) {
         <Card className="min-w-0">
           <CardHeader>
             <CardTitle>
-              {ui("screen.60ca9f88d3eac3")}
-              {loaded ? ` · ${data.total}` : ""}
+              {t("Select a vulnerability")}
+              {data ? ` · ${data.total}` : ""}
             </CardTitle>
-            <CardDescription>{ui("screen.07d6c2e1e99f33")}</CardDescription>
+            <CardDescription>
+              {t("View retest history for this task's vulnerabilities, or start a new retest.")}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex max-h-[32rem] flex-col overflow-y-auto">
             {!loaded && !error ? <Skeleton className="h-24 w-full" /> : null}
@@ -168,11 +100,11 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                 <Button
                   variant={finding.id === selectedId ? "secondary" : "ghost"}
                   className="h-auto w-full shrink-0 flex-col items-start gap-2 whitespace-normal py-3 text-left"
-                  aria-label={ui("screen.d4308763611935", { v0: findingLabel(finding, ui) })}
+                  aria-label={t("Select vulnerability: {name}", { name: findingLabel(finding) })}
                   aria-pressed={finding.id === selectedId}
                   onClick={() => setSelectedId(finding.id)}
                 >
-                  <span className="line-clamp-2 break-words">{findingLabel(finding, ui)}</span>
+                  <span className="line-clamp-2 break-words">{findingLabel(finding)}</span>
                   <span className="flex flex-wrap items-center gap-2">
                     <StatusBadge domain="severity" value={finding.severity} dot />
                     <StatusBadge domain="finding" value={finding.status} dot />
@@ -183,33 +115,32 @@ export function RetestsTab({ taskId }: { taskId: string }) {
             {loaded && findings.length === 0 ? (
               <Empty>
                 <EmptyHeader>
-                  <EmptyTitle>{hasFilters ? ui("screen.92f4bef11dbee5") : ui("screen.02137a3881974e")}</EmptyTitle>
+                  <EmptyTitle>{t("No vulnerabilities to retest")}</EmptyTitle>
                   <EmptyDescription>
-                    {hasFilters ? ui("screen.dbbdbb4b99b6c5") : ui("screen.0791eea83e141a")}
+                    {t("Once this task discovers vulnerabilities, you can manually start a retest here.")}
                   </EmptyDescription>
                 </EmptyHeader>
               </Empty>
             ) : null}
           </CardContent>
-          {loaded && data.total > PAGE_SIZE ? (
+          {data && data.total > PAGE_SIZE ? (
             <CardFooter className="justify-between gap-2">
               <Button
                 variant="outline"
                 size="icon-sm"
-                aria-label={ui("screen.ad0b1aece8cc95")}
+                aria-label={t("Previous page of vulnerabilities")}
                 disabled={page === 1}
                 onClick={() => setPage(page - 1)}
               >
                 <ChevronLeftIcon />
               </Button>
               <span className="text-muted-foreground text-xs">
-                {ui("screen.af50a0fe2a50a3")}
-                {page} / {Math.ceil(data.total / PAGE_SIZE)} {ui("screen.d24d3c99460c7e")}
+                {t("Page {page} / {total}", { page, total: Math.ceil(data.total / PAGE_SIZE) })}
               </span>
               <Button
                 variant="outline"
                 size="icon-sm"
-                aria-label={ui("screen.7b9c46b780fdd4")}
+                aria-label={t("Next page of vulnerabilities")}
                 disabled={page * PAGE_SIZE >= data.total}
                 onClick={() => setPage(page + 1)}
               >
@@ -222,11 +153,10 @@ export function RetestsTab({ taskId }: { taskId: string }) {
           <div className="flex min-w-0 flex-col gap-4">
             <div className="flex flex-col gap-2">
               <div className="flex flex-wrap items-start justify-between gap-2">
-                <h2 className="min-w-0 flex-1 break-words font-medium">{findingLabel(selected, ui)}</h2>
+                <h2 className="min-w-0 flex-1 break-words font-medium">{findingLabel(selected)}</h2>
                 <Button asChild variant="ghost" size="sm">
                   <Link href={`/function/findings/detail?id=${selected.finding_id || selected.id}`}>
-                    {ui("screen.978074e2b1b941")}
-                    <ArrowUpRightIcon data-icon="inline-end" />
+                    {t("Vulnerability details")} <ArrowUpRightIcon data-icon="inline-end" />
                   </Link>
                 </Button>
               </div>
@@ -235,7 +165,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
             <FindingRetestPanel
               key={selected.id}
               findingId={selected.finding_id || selected.id}
-              findingName={findingLabel(selected, ui)}
+              findingName={findingLabel(selected)}
               onCompleted={refresh}
             />
           </div>

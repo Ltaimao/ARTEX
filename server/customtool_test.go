@@ -6,8 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
-	"runtime"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,9 +33,23 @@ func TestRenderTemplateCommand(t *testing.T) {
 
 func TestRenderTemplateHTTP(t *testing.T) {
 	// http: identity (no shell quoting) — raw substitution into url/body.
-	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{"flag": "CTF{abc}"}, identity)
+	// abc is a real param; braces inside the flag value must stay literal.
+	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{
+		"flag": "CTF{abc}",
+		"abc":  "nope",
+	}, identity)
 	if got != "https://x/submit?flag=CTF{abc}" {
 		t.Fatalf("http render: %q", got)
+	}
+}
+
+func TestRenderTemplateDoesNotRescanValues(t *testing.T) {
+	got := renderTemplate("cmd {a} {missing}", map[string]any{
+		"a": "{b}",
+		"b": "; id",
+	}, shellQuote)
+	if got != "cmd '{b}' {missing}" {
+		t.Fatalf("render = %q", got)
 	}
 }
 
@@ -97,7 +112,7 @@ print("port=" + str(a["port"]))
 `
 	out, err := execPython(context.Background(), interp, "test", code,
 		map[string]any{"target": "example.com", "port": float64(8080)},
-		t.TempDir(), nil, 10*time.Second)
+		t.TempDir(), nil, 10*time.Second, ExecPrivilege{})
 	if err != nil {
 		t.Fatalf("execPython error: %v", err)
 	}
@@ -105,6 +120,20 @@ print("port=" + str(a["port"]))
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// With the privilege drop on and no script directory, execPython fails closed: it
+// must not fall back to writing the script under the run directory.
+func TestExecPythonNeedsScriptDirWhenDropping(t *testing.T) {
+	work := t.TempDir()
+	_, err := execPython(context.Background(), "python3", "test", "print(1)", nil, work, nil, time.Second,
+		ExecPrivilege{Enabled: true, UID: DefaultExecUID, GID: DefaultExecGID})
+	if err == nil {
+		t.Fatal("execPython ran without a script directory")
+	}
+	if _, err := os.Lstat(filepath.Join(work, ".tools")); err == nil {
+		t.Fatal(".tools was created under the run directory")
 	}
 }
 
@@ -129,7 +158,7 @@ func TestRunHTTPTool(t *testing.T) {
 		"headers": map[string]string{"Authorization": "Bearer {token}"},
 		"body":    `{"flag":"{flag}"}`,
 	})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw,
+	res, err := (&Server{}).runHTTPTool(context.Background(), "probe", execRaw,
 		map[string]any{"flag": "CTF{x}", "token": "sekret"}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
@@ -177,41 +206,12 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	defer srv.Close()
 
 	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
+	res, err := (&Server{}).runHTTPTool(context.Background(), "probe", execRaw, map[string]any{}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
 	}
 	out := res.Flatten()
 	if len(out) >= 40000 {
 		t.Fatalf("oversized http body was not truncated: len=%d", len(out))
-	}
-}
-
-func TestCustomCommandToolTimeout(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell syntax")
-	}
-	s := &Server{}
-	res, err := s.runCommandTool(context.Background(), []byte(`{"command":"sleep 10", "timeout_ms":100}`), nil, nil)
-	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "timed out") {
-		t.Fatalf("expected timeout, got %s, %v", res.Flatten(), err)
-	}
-}
-
-func TestExecPythonMemoryLimit(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		t.Skip("requires a process memory watchdog")
-	}
-	interp, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable")
-	}
-	t.Setenv("ARTEX_TOOL_MEMORY_LIMIT_MB", "16")
-	_, err = execPython(context.Background(), interp, "test", `import time
-b = bytearray(b'x') * (48 * 1024 * 1024)
-time.sleep(10)
-`, nil, t.TempDir(), nil, 5*time.Second)
-	if err == nil || !strings.Contains(err.Error(), "memory limit exceeded") {
-		t.Fatalf("expected a memory limit error, got %v", err)
 	}
 }
