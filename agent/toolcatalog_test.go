@@ -37,6 +37,40 @@ func TestBuiltinToolSeeds(t *testing.T) {
 	if ts, ok := byKey["add_task_scope"]; !ok || len(ts.Agents) == 0 {
 		t.Errorf("add_task_scope not seeded / has no agent binding: %v", ts.Agents)
 	}
+	// run_nuclei (P0-1) is bound to worker and requires a target; the seed
+	// is what wireTools uses to insert the tools-table row at startup.
+	rn, ok := byKey["run_nuclei"]
+	if !ok {
+		t.Errorf("run_nuclei not seeded")
+	} else {
+		hasWorker := false
+		for _, a := range rn.Agents {
+			if a == "worker" {
+				hasWorker = true
+			}
+		}
+		if !hasWorker {
+			t.Errorf("run_nuclei agents = %v, want to include worker", rn.Agents)
+		}
+		req, _ := rn.Schema["required"].([]any)
+		if req == nil {
+			// norma's InputSchema may encode required as []string.
+			if rs, ok := rn.Schema["required"].([]string); ok {
+				for _, r := range rs {
+					req = append(req, r)
+				}
+			}
+		}
+		hasTarget := false
+		for _, r := range req {
+			if r == "target" {
+				hasTarget = true
+			}
+		}
+		if !hasTarget {
+			t.Errorf("run_nuclei schema required = %v, want target", req)
+		}
+	}
 	// SDK generic tools (incl. sleep, now part of DefaultTools) are deliberately NOT
 	// seeded — every agent owns them; they flow through ToolResolve untouched.
 	for _, k := range []string{"Bash", "Read", "Write", "Edit", "Grep", "sleep"} {
