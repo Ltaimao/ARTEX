@@ -401,3 +401,92 @@ func TestFindingFilenameUnicodeAndIDSuffix(t *testing.T) {
 		t.Fatalf("expected preserved distinct ID suffixes: f1=%q f2=%q", f1, f2)
 	}
 }
+
+func chainFinding(id int64, name, severity, status, verification string) *db.DBFinding {
+	return &db.DBFinding{
+		ID: 1, VulnClass: name, Name: name, Severity: severity,
+		Status: status, VerificationStatus: verification,
+		Summary: "sum " + name, CreatedAt: time.Unix(0, 0),
+	}
+}
+
+func TestFindingsMarkdownWithChains(t *testing.T) {
+	// Steps deliberately out of position order: rendering must sort them.
+	f1 := chainFinding(1, "ssrf", "high", db.FindingConfirmed, db.VerificationUnverified)
+	f2 := chainFinding(2, "rce", "critical", db.FindingPending, db.VerificationVerified)
+	f3 := chainFinding(3, "info leak", "low", db.FindingPending, db.VerificationUnverified)
+	f1.ID, f2.ID, f3.ID = 1, 2, 3
+	chains := []FindingChain{{
+		CaseID: 10, Title: "SSRF to RCE", Description: "internal metadata to shell",
+		Steps: []ChainStep{
+			{Position: 2, LinkNote: "token from metadata reaches the admin API", Finding: f2},
+			{Position: 1, LinkNote: "metadata endpoint is unauthenticated", Finding: f1},
+		},
+	}}
+	md := FindingsMarkdownWithChains([]*db.DBFinding{f1, f2, f3}, chains, time.Unix(0, 0))
+
+	for _, want := range []string{
+		"## Attack Chains",
+		"### Chain 1. SSRF to RCE",
+		"internal metadata to shell",
+		"1. **[HIGH] ssrf** — finding #1, status confirmed",
+		"metadata endpoint is unauthenticated",
+		"2. **[CRITICAL] rce** — finding #2, status pending",
+		"token from metadata reaches the admin API",
+		"- **Total findings**: 3",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("chain report missing %q in\n%s", want, md)
+		}
+	}
+	// The chained findings leave the severity list; the unchained one stays,
+	// with its full detail block, so nothing is dropped.
+	if strings.Contains(md, "### 1. [HIGH] ssrf") || strings.Contains(md, "### 2. [CRITICAL] rce") {
+		t.Errorf("chained findings must not repeat in Vulnerability Details\n%s", md)
+	}
+	if !strings.Contains(md, "### 1. [LOW] info leak") {
+		t.Errorf("unchained finding lost its detail block\n%s", md)
+	}
+	// Plain FindingsMarkdown is unchanged: no chain section, all three listed.
+	plain := FindingsMarkdown([]*db.DBFinding{f1, f2, f3}, time.Unix(0, 0))
+	if strings.Contains(plain, "Attack Chains") {
+		t.Errorf("plain export must not render chains\n%s", plain)
+	}
+	if n := strings.Count(plain, "### "); n != 3 {
+		t.Errorf("plain export: want 3 detail headings, got %d\n%s", n, plain)
+	}
+}
+
+func TestFindingsMarkdownWithChainsRefiltersFalsePositives(t *testing.T) {
+	f1 := chainFinding(1, "ssrf", "high", db.FindingConfirmed, db.VerificationUnverified)
+	f2 := chainFinding(2, "rce", "critical", db.FindingConfirmed, db.VerificationUnverified)
+	f1.ID, f2.ID = 1, 2
+	chains := []FindingChain{{
+		CaseID: 10, Title: "SSRF to RCE",
+		Steps: []ChainStep{
+			{Position: 1, LinkNote: "entry", Finding: f1},
+			{Position: 2, LinkNote: "escalation", Finding: f2},
+		},
+	}}
+	// f2 is flipped to false_positive after chaining: the chain dissolves
+	// (one eligible step left) and both findings fall back to the details
+	// list — f2 included, because the export must not hide a finding.
+	f2.Status = db.FindingFalsePositive
+	f2.VerificationStatus = db.VerificationFalsePositive
+	md := FindingsMarkdownWithChains([]*db.DBFinding{f1, f2}, chains, time.Unix(0, 0))
+	if strings.Contains(md, "## Attack Chains") {
+		t.Errorf("dissolved chain must not render a chain section\n%s", md)
+	}
+	for _, want := range []string{"### 1. [CRITICAL] rce", "### 2. [HIGH] ssrf", "- **Total findings**: 2"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("dissolved chain lost a finding: missing %q in\n%s", want, md)
+		}
+	}
+	// A pending, unverified step is filtered the same way.
+	f2.Status = db.FindingPending
+	f2.VerificationStatus = db.VerificationUnverified
+	md = FindingsMarkdownWithChains([]*db.DBFinding{f1, f2}, chains, time.Unix(0, 0))
+	if strings.Contains(md, "## Attack Chains") {
+		t.Errorf("chain with an unverified step must dissolve\n%s", md)
+	}
+}

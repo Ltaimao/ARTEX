@@ -36,6 +36,35 @@ func findingTitle(f *db.DBFinding) string {
 	return nz(f.Name, nz(f.VulnClass, "Uncategorized"))
 }
 
+// writeFindingDetail renders one finding's full detail block (heading,
+// class/status/evidence/report/traffic) into b. FindingsMarkdown and
+// FindingsMarkdownWithChains share it so a chained finding reads exactly
+// like an unchained one when it falls back to the severity list.
+func writeFindingDetail(b *strings.Builder, i int, f *db.DBFinding) {
+	fmt.Fprintf(b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
+	if f.VulnClass != "" {
+		fmt.Fprintf(b, "- **Class**: %s\n", f.VulnClass)
+	}
+	fmt.Fprintf(b, "- **Status**: %s\n", nz(f.Status, "pending"))
+	fmt.Fprintf(b, "- **Report stage**: %s\n", nz(f.ReportState, "none"))
+	if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
+		fmt.Fprintf(b, "- **Task**: %s\n", desc)
+	}
+	fmt.Fprintf(b, "- **Found at**: %s\n", f.CreatedAt.Format("2006-01-02 15:04:05"))
+	q := qualityFromDBFinding(f)
+	b.WriteString(qualityBullets(q, false))
+	if s := strings.TrimSpace(f.Summary); s != "" {
+		fmt.Fprintf(b, "%s\n\n", s)
+	}
+	if e := strings.TrimSpace(f.Evidence); e != "" {
+		fmt.Fprintf(b, "**Evidence:**\n\n```\n%s\n```\n\n", e)
+	}
+	b.WriteString(qualityNarrative(q))
+	b.WriteString(detailedReportFull(f.Report, "**Detailed report:**"))
+	b.WriteString(findingTrafficMarkdown(f, false))
+	b.WriteString("---\n\n")
+}
+
 // FindingsMarkdown combines a batch of findings into a summary report (summary + grouped by severity,
 // each entry with class/status/owning task/evidence/detailed report).
 func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
@@ -68,28 +97,136 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 
 	b.WriteString("## Vulnerability Details\n\n")
 	for i, f := range items {
-		fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
-		if f.VulnClass != "" {
-			fmt.Fprintf(&b, "- **Class**: %s\n", f.VulnClass)
+		writeFindingDetail(&b, i, f)
+	}
+	return b.String()
+}
+
+// ChainStep is one ordered step of an attack chain for rendering: the
+// finding plus the note explaining how this step leads to the next.
+type ChainStep struct {
+	Position int
+	LinkNote string
+	Finding  *db.DBFinding
+}
+
+// FindingChain is one attack chain (a finding_case) for rendering.
+type FindingChain struct {
+	CaseID      int64
+	Title       string
+	Description string
+	Steps       []ChainStep
+}
+
+// ChainMarkdown renders the "Attack Chains" section for the given chains.
+// It re-filters every step through db.ChainEligibleFinding — a finding
+// flipped to false_positive after being chained never appears here — and
+// drops chains left with fewer than two eligible steps (their findings are
+// not lost: FindingsMarkdownWithChains renders them in the severity list
+// instead). Steps are rendered in position order.
+func ChainMarkdown(chains []FindingChain) string {
+	var b strings.Builder
+	n := 0
+	for _, ch := range chains {
+		steps := make([]ChainStep, 0, len(ch.Steps))
+		for _, s := range ch.Steps {
+			if s.Finding == nil || !db.ChainEligibleFinding(s.Finding) {
+				continue
+			}
+			steps = append(steps, s)
 		}
-		fmt.Fprintf(&b, "- **Status**: %s\n", nz(f.Status, "pending"))
-		fmt.Fprintf(&b, "- **Report stage**: %s\n", nz(f.ReportState, "none"))
-		if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
-			fmt.Fprintf(&b, "- **Task**: %s\n", desc)
+		if len(steps) < 2 {
+			continue
 		}
-		fmt.Fprintf(&b, "- **Found at**: %s\n", f.CreatedAt.Format("2006-01-02 15:04:05"))
-		q := qualityFromDBFinding(f)
-		b.WriteString(qualityBullets(q, false))
-		if s := strings.TrimSpace(f.Summary); s != "" {
-			fmt.Fprintf(&b, "%s\n\n", s)
+		sort.SliceStable(steps, func(i, j int) bool { return steps[i].Position < steps[j].Position })
+		n++
+		fmt.Fprintf(&b, "### Chain %d. %s\n\n", n, strings.TrimSpace(ch.Title))
+		if desc := strings.TrimSpace(ch.Description); desc != "" {
+			fmt.Fprintf(&b, "%s\n\n", desc)
 		}
-		if e := strings.TrimSpace(f.Evidence); e != "" {
-			fmt.Fprintf(&b, "**Evidence:**\n\n```\n%s\n```\n\n", e)
+		for i, s := range steps {
+			f := s.Finding
+			fmt.Fprintf(&b, "%d. **[%s] %s** — finding #%d, status %s\n", i+1,
+				strings.ToUpper(nz(f.Severity, "info")), findingTitle(f), f.ID, nz(f.Status, "pending"))
+			if note := strings.TrimSpace(s.LinkNote); note != "" {
+				fmt.Fprintf(&b, "   _%s_\n", strings.ReplaceAll(note, "\n", "\n   "))
+			}
 		}
-		b.WriteString(qualityNarrative(q))
-		b.WriteString(detailedReportFull(f.Report, "**Detailed report:**"))
-		b.WriteString(findingTrafficMarkdown(f, false))
-		b.WriteString("---\n\n")
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// FindingsMarkdownWithChains renders the same summary report as
+// FindingsMarkdown, but chains (finding_cases) are presented first as
+// "Attack Chains" — chain title, ordered findings, each step's link note —
+// and only findings in no surviving chain fall through to the severity
+// "Vulnerability Details" list. No finding is dropped: the header total and
+// the severity summary still count every finding in fs, and a chain that
+// dissolves at render time (fewer than two eligible steps left) releases
+// its findings back into the details list.
+func FindingsMarkdownWithChains(fs []*db.DBFinding, chains []FindingChain, generatedAt time.Time) string {
+	items := append([]*db.DBFinding(nil), fs...)
+	sortFindingsForExport(items)
+
+	var b strings.Builder
+	b.WriteString("# Vulnerability Findings Summary Report\n\n")
+	fmt.Fprintf(&b, "- **Generated at**: %s\n", generatedAt.Format("2006-01-02 15:04:05"))
+	fmt.Fprintf(&b, "- **Total findings**: %d\n\n", len(items))
+
+	counts := map[string]int{}
+	for _, f := range items {
+		counts[f.Severity]++
+	}
+	b.WriteString("## Summary\n\n")
+	b.WriteString("| Severity | Count |\n| --- | --- |\n")
+	for _, s := range []struct{ key, label string }{
+		{"critical", "Critical"}, {"high", "High"}, {"medium", "Medium"}, {"low", "Low"},
+	} {
+		fmt.Fprintf(&b, "| %s | %d |\n", s.label, counts[s.key])
+	}
+	b.WriteString("\n")
+
+	if len(items) == 0 {
+		b.WriteString("_No matching vulnerabilities._\n")
+		return b.String()
+	}
+
+	chained := map[int64]bool{}
+	if section := ChainMarkdown(chains); section != "" {
+		b.WriteString("## Attack Chains\n\n")
+		b.WriteString(section)
+		// Mark exactly the findings the rendered chains kept, so the
+		// details list below shows only the rest.
+		for _, ch := range chains {
+			kept := 0
+			for _, s := range ch.Steps {
+				if s.Finding != nil && db.ChainEligibleFinding(s.Finding) {
+					kept++
+				}
+			}
+			if kept < 2 {
+				continue
+			}
+			for _, s := range ch.Steps {
+				if s.Finding != nil && db.ChainEligibleFinding(s.Finding) {
+					chained[s.Finding.ID] = true
+				}
+			}
+		}
+	}
+
+	rest := make([]*db.DBFinding, 0, len(items))
+	for _, f := range items {
+		if !chained[f.ID] {
+			rest = append(rest, f)
+		}
+	}
+	if len(rest) > 0 {
+		b.WriteString("## Vulnerability Details\n\n")
+		for i, f := range rest {
+			writeFindingDetail(&b, i, f)
+		}
 	}
 	return b.String()
 }

@@ -936,6 +936,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/exploration/findings/bulk-status", s.bulkPatchFindingStatus)
 	mux.HandleFunc("POST /api/exploration/findings/bulk-report-state", s.bulkPatchFindingReportState)
 	mux.HandleFunc("DELETE /api/exploration/findings/{id}", s.deleteFinding)
+	mux.HandleFunc("GET /api/tasks/{id}/finding-cases", s.listFindingCases)
+	mux.HandleFunc("POST /api/tasks/{id}/finding-cases", s.createFindingCase)
+	mux.HandleFunc("GET /api/tasks/{id}/finding-cases/{caseId}", s.getFindingCase)
+	mux.HandleFunc("PATCH /api/tasks/{id}/finding-cases/{caseId}", s.updateFindingCase)
+	mux.HandleFunc("DELETE /api/tasks/{id}/finding-cases/{caseId}", s.deleteFindingCase)
+	mux.HandleFunc("POST /api/tasks/{id}/finding-cases/{caseId}/members", s.addFindingCaseMember)
+	mux.HandleFunc("PATCH /api/tasks/{id}/finding-cases/{caseId}/members/{findingId}", s.updateFindingCaseMember)
+	mux.HandleFunc("DELETE /api/tasks/{id}/finding-cases/{caseId}/members/{findingId}", s.removeFindingCaseMember)
 	mux.HandleFunc("GET /api/exploration/intents", s.intents)
 	mux.HandleFunc("GET /api/exploration/graph", s.explorationGraph)
 	mux.HandleFunc("GET /api/exploration/nodes", s.explorationNodes)
@@ -2643,7 +2651,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	switch format {
 	case "md-single":
 		setDownload("text/markdown; charset=utf-8", "findings-"+stamp+".md")
-		_, _ = w.Write([]byte(report.FindingsMarkdown(fs, now)))
+		_, _ = w.Write([]byte(s.findingsMarkdownWithChains(fs, now)))
 	case "md-zip":
 		path := filepath.Join(stage, "findings.zip")
 		if err := buildFindingsEvidenceZip(path, fs, stage, now); err != nil {
