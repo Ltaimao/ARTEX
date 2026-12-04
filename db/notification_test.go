@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -958,4 +959,88 @@ func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
 	if snap.Name != "retest target" || snap.Severity != "high" {
 		t.Fatalf("snapshot lacks render fields: %+v", snap)
 	}
+}
+
+// --- P1 B5: marking a finding resolved automatically opens one retest. ---
+
+func TestSetFindingStatusWithNotifyAutoRetestsOnResolved(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+
+	tk, err := d.CreateTask("auto retest test", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(tk.ID) })
+	es := d.Exploration(tk.ExplorationID)
+	f, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: tk.ID, Worker: "test", VulnClass: "SQL injection", Name: "auto retest case",
+		Severity: "high", Summary: "summary",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid := f.FindingID
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
+		_, _ = d.Exec(`DELETE FROM notification_events WHERE finding_id=$1`, fid)
+		_, _ = d.DeleteFinding(fid)
+	})
+
+	retestCount := func() int {
+		t.Helper()
+		rows, err := d.ListFindingRetests(fid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rows)
+	}
+
+	// A non-resolved change opens nothing.
+	if _, _, _, err := d.SetFindingStatusWithNotify(ctx, fid, FindingConfirmed); err != nil {
+		t.Fatal(err)
+	}
+	if n := retestCount(); n != 0 {
+		t.Fatalf("confirmed: retest rows = %d, want 0", n)
+	}
+
+	// First resolve: exactly one pending retest row, marked automatic.
+	if _, _, _, err := d.SetFindingStatusWithNotify(ctx, fid, FindingResolved); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.ListFindingRetests(fid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("resolved: retest rows = %d, want 1", len(rows))
+	}
+	if rows[0].Status != "pending" || !strings.Contains(rows[0].Notes, "auto") {
+		t.Fatalf("retest row = %+v, want pending with an automatic note", rows[0])
+	}
+
+	// Resolve again after moving away: the open row is reused, not duplicated.
+	if _, _, _, err := d.SetFindingStatusWithNotify(ctx, fid, FindingConfirmed); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := d.SetFindingStatusWithNotify(ctx, fid, FindingResolved); err != nil {
+		t.Fatal(err)
+	}
+	if n := retestCount(); n != 1 {
+		t.Fatalf("second resolve: retest rows = %d, want 1", n)
+	}
+
+	// Writing the same status again changes nothing and opens nothing new.
+	if _, _, notified, err := d.SetFindingStatusWithNotify(ctx, fid, FindingResolved); err != nil || notified {
+		t.Fatalf("same-status resolve: notified=%v err=%v, want no event", notified, err)
+	}
+	if n := retestCount(); n != 1 {
+		t.Fatalf("same-status resolve: retest rows = %d, want 1", n)
+	}
+}
+
+func TestAutoRetestOnResolvedMissingFindingIsSilent(t *testing.T) {
+	d := notifyTestDB(t)
+	// A missing finding must only be logged, never error or panic.
+	d.autoRetestOnResolved(context.Background(), 999999999)
 }

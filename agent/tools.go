@@ -1857,7 +1857,23 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		// retry hits the same check and is suppressed again.
 		if a.ForceRegister {
 			slog.Info("[triage] override: force_register set, registering without duplicate check", "candidate", a.Name)
+		} else if fp := t.findFalsePositive(input); fp != nil {
+			// Known false positive (P1 B3 library): same task, same vulnclass,
+			// overlapping asset. Checked before the fingerprint pass so a
+			// reworded re-report of a judged false positive is blocked even
+			// when its fingerprint does not match exactly.
+			nodeID := int64(0)
+			if fp.NodeID != nil {
+				nodeID = *fp.NodeID
+			}
+			return falsePositiveNotRegistered(fp.ID, nodeID, "false_positive_library", ""), nil
 		} else if dup, ok := t.fingerprintDuplicate(input); ok {
+			if dup.FalsePositive {
+				// Fingerprint match against a finding already judged a false
+				// positive: the candidate is the same non-defect, not a
+				// duplicate to extend.
+				return falsePositiveNotRegistered(dup.FindingID, dup.NodeID, "fingerprint", dup.Fingerprint), nil
+			}
 			res := map[string]any{
 				"duplicate_of_finding_id":      dup.FindingID,
 				"duplicate_of_finding_node_id": dup.NodeID,

@@ -122,3 +122,11 @@ func (s *ExplorationStore) FindingDedupMetadata(findingIDs []int64) (map[int64]F
 	}
 	return out, rows.Err()
 }
+
+// FindFalsePositive returns the newest known false positive in this task with
+// the same vulnerability class and an overlapping asset (P1 B3 library), or
+// nil when there is none. Thin delegate so agent code reaches the query
+// through the exploration store.
+func (s *ExplorationStore) FindFalsePositive(taskID int64, vulnclass string, assetIDs []int64) (*DBFinding, error) {
+	return s.db.FindFalsePositive(taskID, vulnclass, assetIDs)
+}

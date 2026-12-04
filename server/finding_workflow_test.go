@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -308,6 +311,9 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 		t.Fatal(list, err)
 	}
 	// The write is scoped to the finding's owning task, like the reporter run.
+	// P1 B6: the gate needs the finding confirmed first (the S1 assess and
+	// the gate are not what this test exercises).
+	confirmFinding(t, s, f.FindingID)
 	workflowCall(t, findingTaskContext(t, s, f.NodeID), workflowTool(t, tools, "update_finding_report"), map[string]any{"finding_id": f.NodeID, "evidence_version": summary.Version, "report": "## Local report\n\nVerified baseline and proof using saved evidence."}, false)
 	updated, err := pg.GetFinding(f.FindingID)
 	if err != nil || updated.ReportEvidenceVersion != summary.Version || updated.EvidenceVersion != summary.Version {
@@ -329,4 +335,193 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	}
 	workflowCall(t, ctx, workflowTool(t, off, "get_finding_traffic"), map[string]any{"finding_id": f.FindingID}, false)
 	workflowTool(t, off, "update_finding_report")
+}
+
+// --- P1 B2 + B7 end to end: a new finding fires the verifier exactly once,
+// a verified verdict confirms it and re-triggers the reporter, and the
+// reporter then writes the report the gate (B6) had refused at first run. ---
+
+func TestFindingVerificationTriggerEndToEnd(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	pg := s.m.pg
+	stored, err := pg.GetFinding(f.FindingID)
+	if err != nil || stored == nil || stored.TaskID == nil {
+		t.Fatalf("load finding: %v %+v", err, stored)
+	}
+	tid := *stored.TaskID
+	task, ok := s.m.Task(strconv.FormatInt(tid, 10))
+	if !ok {
+		t.Fatalf("task %d not in manager", tid)
+	}
+
+	// The fake provider answers for both agents: the verifier opens the
+	// session, records "verified", and ends; the reporter writes the report.
+	var calls atomic.Int32
+	var targetNodeID atomic.Int64
+	provider := retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		switch calls.Add(1) {
+		case 1:
+			// Verifier: open the session for the new finding.
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "verify-ctx", Name: "get_finding_verification_context", Input: json.RawMessage(fmt.Sprintf(`{"finding_node_id":%d}`, targetNodeID.Load()))}}}, "tool_use", llm.Usage{}, nil
+		case 2:
+			// Verifier: record the verdict.
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "verify-result", Name: "record_finding_verification", Input: json.RawMessage(`{"verdict":"verified","summary":"exploit reproduced against the live service","evidence":"request/response pair shows the injection"}`)}}}, "tool_use", llm.Usage{}, nil
+		case 3:
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("verification complete")}}, "end_turn", llm.Usage{}, nil
+		case 4:
+			// Reporter (re-triggered after verification): write the report.
+			// NOTE: evidence_version is omitted, not null — the chat
+			// framework validates tool input against the schema and
+			// rejects an explicit null for an integer field.
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "write-report", Name: "update_finding_report", Input: json.RawMessage(fmt.Sprintf(`{"finding_id":%d,"report":"## Verified report\n\nReproduced and confirmed."}`, targetNodeID.Load()))}}}, "tool_use", llm.Usage{}, nil
+		default:
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("done")}}, "end_turn", llm.Usage{}, nil
+		}
+	}}
+	// Install the fake LLM + tool wiring before any trigger fires:
+	// StartTriggeredRun drops the fire entirely when no chat agent exists.
+	s.chatAgent = agent.NewChatAgent(provider, "test", s.m.dir, nil, 10000)
+	s.chatAgent.SetNonStreaming(func() bool { return true })
+	oldAugment, oldResolve, oldPrompt := agent.ToolAugment(), agent.ToolResolve(), agent.PromptOverride()
+	agent.SetToolAugment(func(context.Context, string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
+		tools := append(append([]actool.CoreTool{}, s.findingVerificationTools()...), s.toolUpdateFindingReport())
+		return tools, agent.DeferredInfo{}, func() {}
+	})
+	agent.SetToolResolve(nil)
+	agent.SetPromptOverride(func(key string) (string, bool) {
+		switch key {
+		case db.FindingVerificationAgentKey:
+			return agent.VerifierDefaultPrompt, true
+		case "reporter":
+			return agent.ReporterDefaultPrompt, true
+		}
+		return "", false
+	})
+	t.Cleanup(func() {
+		agent.SetToolAugment(oldAugment)
+		agent.SetToolResolve(oldResolve)
+		agent.SetPromptOverride(oldPrompt)
+	})
+
+	// The fixture finding predates the scheduler watermark: the trigger must
+	// not replay it. The watermark is shared state in the test database and
+	// an earlier fixture already seeded it, so clear it first: init() then
+	// re-seeds to the current max, which includes the fixture finding
+	// (production seeds it once at first start, so this is test-only).
+	if _, err := pg.Exec(`DELETE FROM scheduler_state WHERE key=$1`, schedKeyLastFinding); err != nil {
+		t.Fatal(err)
+	}
+	sc := newScheduler(s)
+	sc.init()
+	sc.step()
+	if n := queuedRuns(t, s, db.FindingVerificationAgentKey); n != 0 {
+		t.Fatalf("pre-existing finding replayed: %d verifier runs queued", n)
+	}
+
+	// A second finding created after the watermark fires exactly one run.
+	f2, err := s.evidenceStore().Record(context.Background(), db.RecordFindingInput{TaskID: tid, ExplorationID: task.ExpID, Worker: "test", VulnClass: "SQLi", Summary: "second finding", Name: "Second", Severity: "high"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetNodeID.Store(f2.NodeID)
+	sc.step()
+	item := takeQueuedRun(t, s, db.FindingVerificationAgentKey)
+	if item.agentKey != db.FindingVerificationAgentKey {
+		t.Fatalf("queued run agent = %q, want verifier", item.agentKey)
+	}
+	if !strings.Contains(item.message, fmt.Sprintf("finding node id %d", f2.NodeID)) {
+		t.Fatalf("trigger message must carry the finding node id: %q", item.message)
+	}
+
+	// Run the verifier turn as the pump would.
+	runTriggerItem(t, s, item)
+	rows, err := pg.ListFindingVerifications(f2.FindingID)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("verifications after trigger: %v rows=%d", err, len(rows))
+	}
+	if rows[0].Status != "completed" || rows[0].Verdict != "verified" {
+		t.Fatalf("verification row = %+v, want completed/verified", rows[0])
+	}
+	got, err := pg.GetFinding(f2.FindingID)
+	if err != nil || got == nil || got.Status != db.FindingConfirmed || got.VerificationStatus != db.VerificationVerified {
+		t.Fatalf("finding after verification = %+v err=%v, want confirmed/verified", got, err)
+	}
+	if got.Report != "" {
+		t.Fatalf("report must still be empty before the reporter re-run, got %q", got.Report)
+	}
+
+	// The verified verdict re-triggered the reporter exactly once.
+	reporterItem := takeQueuedRun(t, s, "reporter")
+	if !strings.Contains(reporterItem.message, "has passed verification") {
+		t.Fatalf("reporter re-trigger message = %q, want the verification note", reporterItem.message)
+	}
+
+	// Run the reporter turn: the gate now passes, the report is written,
+	// and the receipt check must not un-verify the finding.
+	runTriggerItem(t, s, reporterItem)
+	got, err = pg.GetFinding(f2.FindingID)
+	if err != nil || got == nil || got.Report != "## Verified report\n\nReproduced and confirmed." {
+		t.Fatalf("report after reporter re-run = %+v err=%v", got, err)
+	}
+	if got.VerificationStatus != db.VerificationVerified || got.Status != db.FindingConfirmed {
+		t.Fatalf("reporter re-run downgraded the finding: status=%s verification=%s", got.Status, got.VerificationStatus)
+	}
+	if n := queuedRuns(t, s, "reporter"); n != 0 {
+		t.Fatalf("reporter re-triggered again after writing the report: %d runs queued", n)
+	}
+	// And the verifier must not fire again for the same finding.
+	if n := queuedRuns(t, s, db.FindingVerificationAgentKey); n != 0 {
+		t.Fatalf("verifier re-queued after completion: %d runs", n)
+	}
+}
+
+// runTriggerItem runs one queued trigger fire synchronously, mirroring
+// runTriggeredRun — except with a live context. The traffic fixture's
+// server context is cancelled (StartTriggeredRun only queues under it),
+// and runTriggeredRun derives its turn context from it, so the turn would
+// return before the Chat runs. The source tasks are attached exactly as
+// runConversationSync does, so the reporter run carries its task scope.
+func runTriggerItem(t *testing.T, s *Server, item triggeredRun) {
+	t.Helper()
+	pg := s.m.pg
+	c, err := pg.CreateConversationGated(item.agentKey, firstLine(item.title, 60), nil, item.targetGate)
+	if err != nil {
+		t.Fatalf("create conversation for %s: %v", item.agentKey, err)
+	}
+	msg := finalTriggerMessage(item)
+	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
+		t.Fatalf("append trigger message: %v", err)
+	}
+	ctx, cancel := context.WithCancelCause(intercept.WithConvID(context.Background(), c.ID))
+	ctx = agent.WithSourceTasks(ctx, item.sourceTaskIDs)
+	s.runConversationTurn(ctx, cancel, c, msg, s.convBusyKey(c.ID))
+}
+
+// queuedRuns returns the number of queued trigger fires for an agent.
+func queuedRuns(t *testing.T, s *Server, agentKey string) int {
+	t.Helper()
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	return len(s.triggerQ[agentKey])
+}
+
+// takeQueuedRun pops the single queued fire for an agent (the pump's
+// parallel/none path), failing the test when the queue is empty or has more
+// than one fire.
+func takeQueuedRun(t *testing.T, s *Server, agentKey string) triggeredRun {
+	t.Helper()
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	cfg, ok := s.triggerCfg[agentKey]
+	if !ok {
+		t.Fatalf("no trigger config queued for %s", agentKey)
+	}
+	q := s.triggerQ[agentKey]
+	if len(q) != 1 {
+		t.Fatalf("trigger queue for %s = %d fires, want exactly 1", agentKey, len(q))
+	}
+	item := s.nextTriggerRun(agentKey, cfg)
+	delete(s.triggerQ, agentKey)
+	delete(s.triggerCfg, agentKey)
+	return item
 }

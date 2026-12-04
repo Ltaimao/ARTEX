@@ -330,3 +330,145 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 	}
 	_, _ = s.m.pg.SavePrompt(a.ID, agent.RetesterDefaultPrompt, "restore", "test")
 }
+
+// --- P1 B1: the verifier agent is seeded, editable, bound to its tools, and
+// fires on new findings. ---
+
+func newVerifierServer(t *testing.T) (*Server, int64) {
+	t.Helper()
+	dsn, _, err := db.DSN()
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	td := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Server{ctx: ctx, m: &Manager{pg: pg, dir: td, tasks: map[string]*Task{}},
+		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{}}
+	if err := s.seedFindingVerifier(); err != nil {
+		t.Fatal(err)
+	}
+	fid, err := pg.AddFinding(0, 0, "verifier-server", "verifier test", "high", "summary", "original proof", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldAugment, oldResolve, oldPrompt := agent.ToolAugment(), agent.ToolResolve(), agent.PromptOverride()
+	agent.SetToolAugment(func(context.Context, string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
+		return s.findingVerificationTools(), agent.DeferredInfo{}, func() {}
+	})
+	agent.SetToolResolve(nil)
+	agent.SetPromptOverride(func(string) (string, bool) { return agent.VerifierDefaultPrompt, true })
+	t.Cleanup(func() {
+		cancel()
+		waitRetestIdle(t, s)
+		agent.SetToolAugment(oldAugment)
+		agent.SetToolResolve(oldResolve)
+		agent.SetPromptOverride(oldPrompt)
+		_, _ = pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_verifications WHERE finding_id=$1)`, fid)
+		_, _ = pg.DeleteFinding(fid)
+		pg.Close()
+	})
+	return s, fid
+}
+
+func TestVerifierSeedingAndScope(t *testing.T) {
+	s, fid := newVerifierServer(t)
+	_ = fid
+
+	a, err := s.m.pg.GetAgentByKey(db.FindingVerificationAgentKey)
+	if err != nil || a == nil {
+		t.Fatalf("verifier agent missing: %v", err)
+	}
+	if a.Builtin || !a.Enabled {
+		t.Fatalf("verifier agent must be editable and enabled: %+v", a)
+	}
+
+	// Exactly one OnFinding trigger, enabled, carrying the verifier message.
+	var triggerCount int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM agent_triggers WHERE agent_key=$1`, db.FindingVerificationAgentKey).Scan(&triggerCount); err != nil || triggerCount != 1 {
+		t.Fatalf("verifier triggers = %d, want exactly 1 (err=%v)", triggerCount, err)
+	}
+	var onFinding bool
+	var message string
+	var enabled bool
+	if err := s.m.pg.QueryRow(`SELECT on_finding, enabled, finding_message FROM agent_triggers WHERE agent_key=$1`, db.FindingVerificationAgentKey).
+		Scan(&onFinding, &enabled, &message); err != nil {
+		t.Fatalf("verifier trigger missing: %v", err)
+	}
+	if !onFinding || !enabled || message != verifierFindingMessage {
+		t.Fatalf("verifier trigger = on_finding=%v enabled=%v message=%q", onFinding, enabled, message)
+	}
+
+	// Both tools exist, are enabled, and are bound to the verifier agent.
+	for _, key := range []string{"get_finding_verification_context", "record_finding_verification"} {
+		tool, err := s.m.pg.GetTool(key)
+		if err != nil || tool == nil || !tool.Enabled {
+			t.Fatalf("tool %s missing or disabled: %v %+v", key, err, tool)
+		}
+		found := false
+		for _, k := range tool.Agents {
+			if k == db.FindingVerificationAgentKey {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("tool %s is not bound to the verifier: %v", key, tool.Agents)
+		}
+	}
+
+	// A tool call outside a verification conversation is refused.
+	for _, tool := range s.findingVerificationTools() {
+		res, err := tool.Call(t.Context(), json.RawMessage(`{"verdict":"verified","summary":"x","evidence":"y"}`), nil)
+		if err != nil || !res.IsError {
+			t.Fatal("unassociated conversation accepted", tool.Name(), res, err)
+		}
+	}
+
+	// Re-seeding preserves a customized prompt.
+	if _, err := s.m.pg.SavePrompt(a.ID, "customized verifier prompt", "test", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.seedFindingVerifier(); err != nil {
+		t.Fatal(err)
+	}
+	var prompt string
+	if err := s.m.pg.QueryRow(`SELECT p.template_text FROM agent_prompts p JOIN agents a ON a.current_prompt_id=p.id WHERE a.key=$1`, a.Key).Scan(&prompt); err != nil || prompt != "customized verifier prompt" {
+		t.Fatal("seed overwrote prompt", prompt, err)
+	}
+	_, _ = s.m.pg.SavePrompt(a.ID, agent.VerifierDefaultPrompt, "restore", "test")
+}
+
+// --- P1 B5: marking a finding resolved through the API opens a retest AND
+// runs it (not just a row). ---
+
+func TestResolvedAutoRetestRuns(t *testing.T) {
+	s, fid := newRetestServer(t)
+	var calls atomic.Int32
+	setRetestProvider(s, retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		if calls.Add(1) == 1 {
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"fix is effective","evidence":"the original trigger condition no longer works; the normal control remains usable."}`)}}}, "tool_use", llm.Usage{}, nil
+		}
+		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("conclusion saved")}}, "end_turn", llm.Usage{}, nil
+	}})
+
+	w := retestRequest(s.patchFinding, "PATCH", fid, `{"status":"resolved"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve: %d %s", w.Code, w.Body)
+	}
+	waitRetestIdle(t, s)
+
+	rows, err := s.m.pg.ListFindingRetests(fid)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("retests after resolve: %v rows=%d", err, len(rows))
+	}
+	if rows[0].Status != "completed" || rows[0].Verdict != "fixed" {
+		t.Fatalf("retest row = %+v, want completed/fixed", rows[0])
+	}
+	f, err := s.m.pg.GetFinding(fid)
+	if err != nil || f == nil || f.Status != db.FindingFixed {
+		t.Fatalf("finding after auto retest = %+v err=%v, want fixed", f, err)
+	}
+}

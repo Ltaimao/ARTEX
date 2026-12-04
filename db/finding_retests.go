@@ -147,8 +147,7 @@ func (r *FindingRetest) InitialMessage() string {
 	return msg
 }
 
-func (d *DB) ListFindingRetests(findingID int64) ([]*FindingRetest, error) {
-	rows, err := d.Query(`SELECT `+retestCols+` FROM finding_retests WHERE finding_id=$1 ORDER BY id DESC`, findingID)
+func (d *DB) ListFindingRetests(findingID int64) ([]*FindingRetest, error) {	rows, err := d.Query(`SELECT `+retestCols+` FROM finding_retests WHERE finding_id=$1 ORDER BY id DESC`, findingID)
 	if err != nil {
 		return nil, err
 	}
@@ -162,6 +161,11 @@ func (d *DB) ListFindingRetests(findingID int64) ([]*FindingRetest, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// GetFindingRetest returns one retest row by id, or nil when there is none.
+func (d *DB) GetFindingRetest(id int64) (*FindingRetest, error) {
+	return scanRetest(d.QueryRow(`SELECT `+retestCols+` FROM finding_retests WHERE id=$1`, id))
 }
 
 func (d *DB) FindingRetestForConversation(ctx context.Context, conversationID int64) (*FindingRetest, error) {
@@ -280,6 +284,21 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		// and several tests, beyond the scope of this change.
 		if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingFixed); err != nil {
 			return err
+		}
+	}
+	if finalStatus == "completed" && verdict == "reproduced" {
+		// P1 B5: a finding marked resolved that still reproduces is not fixed
+		// — reopen it as confirmed. Only from resolved: a reproduced verdict
+		// on a pending finding only upgrades the machine verification state
+		// (above), it does not move the human disposition.
+		var curStatus string
+		if err := tx.QueryRow(`SELECT COALESCE(status,'pending') FROM findings WHERE id=$1`, findingID).Scan(&curStatus); err != nil {
+			return err
+		}
+		if curStatus == FindingResolved {
+			if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingConfirmed); err != nil {
+				return err
+			}
 		}
 	}
 	if finalStatus == "completed" {

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"regexp"
@@ -12,14 +13,18 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // findingFingerprintMatch is a deterministic duplicate hit against an already
 // registered finding (#473), complementing the advisory LLM triage pass.
+// FalsePositive marks a match against a finding already judged a false
+// positive: the candidate is the same non-defect, not a duplicate to extend.
 type findingFingerprintMatch struct {
-	FindingID   int64
-	NodeID      int64
-	Fingerprint string
+	FindingID     int64
+	NodeID        int64
+	Fingerprint   string
+	FalsePositive bool
 }
 
 var (
@@ -210,13 +215,47 @@ func dedupSortedStrings(in []string) []string {
 	return out
 }
 
-func isDismissedFindingStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "false_positive", "ignored", "duplicate":
-		return true
-	default:
-		return false
+func isFalsePositiveStatus(status string) bool {
+	return strings.EqualFold(strings.TrimSpace(status), "false_positive")
+}
+
+// findFalsePositive checks the task's known false positives (same vulnclass +
+// overlapping asset, P1 B3 library) before any other dedup. A DB error fails
+// open with a warning: a lookup outage must not block registration.
+func (t *ToolSet) findFalsePositive(in db.RecordFindingInput) *db.DBFinding {
+	if t.ts == nil {
+		return nil
 	}
+	fp, err := t.ts.FindFalsePositive(in.TaskID, in.VulnClass, in.AssetIDs)
+	if err != nil {
+		slog.Warn("[dedup] false-positive lookup skipped", "err", err)
+		return nil
+	}
+	return fp
+}
+
+// falsePositiveNotRegistered builds the "not registered again" answer for a
+// candidate that matches a known false positive, mirroring the duplicate
+// answer's shape in report_finding. nodeID is 0 when the FP row has no
+// exploration node; fingerprint is "" unless the match came from the
+// deterministic fingerprint check.
+func falsePositiveNotRegistered(findingID, nodeID int64, source, fingerprint string) actool.Result {
+	res := map[string]any{
+		"false_positive_of_finding_id": findingID,
+		"dedup_source":                 source,
+		"evidence_status":              "false_positive_not_registered",
+		"note": fmt.Sprintf("This finding matches a false positive already judged in this task (finding_id %d), so no new finding was created. "+
+			"If the new evidence is in fact a distinct defect (different endpoint, parameter or root cause), call report_finding again with force_register=true.",
+			findingID),
+	}
+	if nodeID > 0 {
+		res["false_positive_of_finding_node_id"] = nodeID
+	}
+	if fingerprint != "" {
+		res["fingerprint"] = fingerprint
+	}
+	raw, _ := json.Marshal(res)
+	return actool.Text(fmt.Sprintf("finding matched known false positive finding_id %d — not registered again\n%s", findingID, raw))
 }
 
 // fingerprintDuplicate checks already registered active findings in this task,
@@ -278,9 +317,6 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 			continue
 		}
 		m := meta[n.FindingID]
-		if isDismissedFindingStatus(m.Status) {
-			continue
-		}
 		var payload struct {
 			VulnClass string `json:"vulnclass"`
 			Name      string `json:"name"`
@@ -293,9 +329,6 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 		if json.Unmarshal(n.Payload, &payload) != nil {
 			continue
 		}
-		if isDismissedFindingStatus(payload.Status) {
-			continue
-		}
 		existingFP := FindingFingerprint(db.RecordFindingInput{
 			VulnClass: payload.VulnClass,
 			Name:      payload.Name,
@@ -304,12 +337,18 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 			AssetIDs:  m.AssetIDs,
 		})
 		if existingFP != "" && existingFP == candFP {
+			// A fingerprint match against a finding already judged a false
+			// positive blocks the candidate as the same non-defect (P1 B3);
+			// it is NOT an ordinary duplicate to extend. The findings-table
+			// status is authoritative, the node payload mirrors it.
+			fp := isFalsePositiveStatus(m.Status) || isFalsePositiveStatus(payload.Status)
 			slog.Info("[dedup] deterministic fingerprint matched existing finding",
-				"finding_id", n.FindingID, "node_id", n.ID, "fingerprint", candFP)
+				"finding_id", n.FindingID, "node_id", n.ID, "fingerprint", candFP, "false_positive", fp)
 			return findingFingerprintMatch{
-				FindingID:   n.FindingID,
-				NodeID:      n.ID,
-				Fingerprint: candFP,
+				FindingID:     n.FindingID,
+				NodeID:        n.ID,
+				Fingerprint:   candFP,
+				FalsePositive: fp,
 			}, true
 		}
 	}

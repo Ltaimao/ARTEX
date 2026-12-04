@@ -244,5 +244,78 @@ func (s *Server) finishRetest(id int64, status, reason string) {
 	if err := s.m.pg.FinishFindingRetest(id, status, reason); err != nil {
 		// Surface failure to the conversation runner rather than inventing a result.
 		log.Printf("[retest %d] finish: %v", id, err)
+		return
 	}
+	// A reproduced/fixed retest is an independent proof: if the finding still
+	// has no report, the reporter run that hit the report gate (B6) gets its
+	// second chance now (B7).
+	r, err := s.m.pg.GetFindingRetest(id)
+	if err != nil || r == nil {
+		return
+	}
+	if r.Verdict == "reproduced" || r.Verdict == "fixed" {
+		s.maybeRetriggerReporterForFinding(r.FindingID)
+	}
+}
+
+// startPendingRetestForFinding starts the run of a retest row that was created
+// but never dispatched (P1 B5: the row is created by the status hook in the db
+// layer, the run is dispatched here). The pending→running claim is atomic, so
+// concurrent dispatches run it at most once. Guards mirror startFindingRetest;
+// failures only log — the row stays pending for a manual start.
+func (s *Server) startPendingRetestForFinding(ctx context.Context, findingID int64) {
+	pg := s.m.pg
+	if pg == nil {
+		return
+	}
+	rows, err := pg.ListFindingRetests(findingID)
+	if err != nil || len(rows) == 0 {
+		return
+	}
+	var target *db.FindingRetest
+	for _, r := range rows {
+		if r.Status == "pending" && r.ConversationID != nil {
+			target = r
+			break
+		}
+	}
+	if target == nil {
+		return
+	}
+	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
+	if err != nil || a == nil || !a.Enabled {
+		return
+	}
+	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
+		t, err := pg.GetTool(key)
+		if err != nil || t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
+			log.Printf("[retest] auto start skipped: tool %s is not enabled and bound to the retester", key)
+			return
+		}
+	}
+	if s.resolveChatAgent(&db.Conversation{AgentKey: a.Key}) == nil {
+		return
+	}
+	if s.ctx.Err() != nil {
+		return
+	}
+	// Atomically claim the row (pending→running) BEFORE the turn starts:
+	// this serialises dispatches — a second dispatch of the same row sees
+	// started=false and spawns no turn at all. The turn seals rows that
+	// are 'running' when it begins (see runConversationTurn), so the
+	// claim here is what lets the turn seal the verdict it records.
+	started, err := pg.StartFindingRetest(ctx, target.ID)
+	if err != nil || !started {
+		return
+	}
+	conv, err := pg.GetConversation(*target.ConversationID)
+	if err != nil || conv == nil {
+		log.Printf("[retest] auto start: load conversation %d: %v", *target.ConversationID, err)
+		return
+	}
+	busyKey := s.convBusyKey(conv.ID)
+	s.chatMu.Lock()
+	s.chatBusy[busyKey] = true
+	s.chatMu.Unlock()
+	s.runConversation(conv, target.InitialMessage(), busyKey)
 }

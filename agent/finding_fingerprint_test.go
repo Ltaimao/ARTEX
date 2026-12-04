@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -154,15 +155,125 @@ func TestReportFindingFingerprintDedupWithoutTriageClientAndComplementsTriage(t 
 		t.Fatalf("expected 3 findings after force_register, got %d", got)
 	}
 
-	// 5. Dismissed (false_positive) findings must not suppress a new registration.
+	// 5. P1 B3: a dismissed (false_positive) finding now BLOCKS re-discovery
+	// with the same fingerprint instead of letting it through — a known
+	// false positive must not be re-registered by the next run.
 	if _, err := d.Exec(`UPDATE findings SET status='false_positive' WHERE task_id=$1`, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	ts.SetTriageClient(nil)
-	if res := callGuardTool(t, ts.addFinding(), dup); res.IsError || strings.Contains(res.Flatten(), "duplicate_not_registered") {
-		t.Fatalf("false_positive finding must not suppress re-discovery, got: %s", res.Flatten())
+	res = callGuardTool(t, ts.addFinding(), dup)
+	if res.IsError {
+		t.Fatalf("false_positive fingerprint hit returned error: %s", res.Flatten())
+	}
+	text = res.Flatten()
+	if !strings.Contains(text, "false_positive_not_registered") || !strings.Contains(text, `"dedup_source":"fingerprint"`) {
+		t.Fatalf("false_positive finding must block re-discovery, got: %s", text)
+	}
+	if got := len(findingNodes(t, ts)); got != 3 {
+		t.Fatalf("expected still 3 findings after false_positive re-discovery, got %d", got)
+	}
+
+	// 6. force_register=true is the escape hatch for a wrongly dismissed
+	// finding: it bypasses the false-positive block and registers again.
+	forcedFP := `{"force_register":true,"vulnclass":"sqli","severity":"high","name":"Actually real login SQLi","summary":"POST https://target.lab.local/api/login?user=admin second bug"}`
+	if res := callGuardTool(t, ts.addFinding(), forcedFP); res.IsError || strings.Contains(res.Flatten(), "false_positive_not_registered") {
+		t.Fatalf("force_register must override the false-positive block, got: %s", res.Flatten())
 	}
 	if got := len(findingNodes(t, ts)); got != 4 {
-		t.Fatalf("expected 4 findings after false_positive re-discovery, got %d", got)
+		t.Fatalf("expected 4 findings after force_register over a false positive, got %d", got)
+	}
+}
+
+// TestReportFindingFalsePositiveLibraryBlocksDifferentFingerprint covers the
+// P1 B3 library path: a finding whose fingerprint does NOT match any existing
+// one is still blocked when the task's false-positive library has the same
+// vulnclass on an overlapping asset.
+func TestReportFindingFalsePositiveLibraryBlocksDifferentFingerprint(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTaskWithOptions("fp library dedup", "verify library block", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.DeleteFindingsByTask(task.ID)
+		_ = d.DeleteTask(task.ID)
+	})
+
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker-1")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
+
+	// asset_ids must reference real assets (exploration_anchors has an FK):
+	// create three IPs — one shared, one overlapping, one disjoint.
+	ips := []string{"203.0.113.41", "203.0.113.42", "203.0.113.43"}
+	t.Cleanup(func() {
+		for _, ip := range ips {
+			_, _ = d.Exec(`DELETE FROM assets WHERE ip=$1`, ip)
+		}
+	})
+	out := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{
+			map[string]any{"type": "ip", "ip": ips[0]},
+			map[string]any{"type": "ip", "ip": ips[1]},
+			map[string]any{"type": "ip", "ip": ips[2]},
+		},
+		"task_id": task.ID,
+	})
+	if errs, _ := out["errors"].([]any); len(errs) > 0 {
+		t.Fatalf("insert assets errors: %v", errs)
+	}
+	assetID := func(ip string) int64 {
+		t.Helper()
+		var id int64
+		if err := d.QueryRow(`SELECT id FROM assets WHERE type='ip' AND ip=$1`, ip).Scan(&id); err != nil || id == 0 {
+			t.Fatalf("asset %s not created: %v", ip, err)
+		}
+		return id
+	}
+	shared, overlapping, disjoint := assetID(ips[0]), assetID(ips[1]), assetID(ips[2])
+
+	// Register a finding on the shared asset, then mark it a false positive.
+	first := fmt.Sprintf(`{"vulnclass":"SQLi","severity":"high","name":"Login SQLi","summary":"POST https://target.lab.local/api/login?user=admin vulnerable to boolean SQLi","asset_ids":[%d]}`, shared)
+	if res := callGuardTool(t, ts.addFinding(), first); res.IsError {
+		t.Fatalf("first report_finding failed: %s", res.Flatten())
+	}
+	nodes := findingNodes(t, ts)
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 finding after first report, got %d", len(nodes))
+	}
+	if _, err := d.SetFindingStatus(nodes[0].FindingID, db.FindingFalsePositive); err != nil {
+		t.Fatal(err)
+	}
+
+	// A different endpoint (different fingerprint) with the same vulnclass
+	// and the same asset must be blocked by the library, before triage.
+	triageMock := &countingTriageClient{}
+	ts.SetTriageClient(triageMock)
+	other := fmt.Sprintf(`{"vulnclass":"sqli","severity":"high","name":"Search SQLi","summary":"GET https://target.lab.local/api/search?q=abc vulnerable to UNION SQLi","asset_ids":[%d,%d]}`, shared, overlapping)
+	res := callGuardTool(t, ts.addFinding(), other)
+	if res.IsError {
+		t.Fatalf("library block returned error: %s", res.Flatten())
+	}
+	text := res.Flatten()
+	if !strings.Contains(text, "false_positive_not_registered") || !strings.Contains(text, `"dedup_source":"false_positive_library"`) {
+		t.Fatalf("expected library false-positive block, got: %s", text)
+	}
+	if triageMock.calls.Load() != 0 {
+		t.Fatalf("library hit must short-circuit before LLM triage, got %d triage calls", triageMock.calls.Load())
+	}
+	if got := len(findingNodes(t, ts)); got != 1 {
+		t.Fatalf("expected still 1 finding after library block, got %d", got)
+	}
+
+	// Same class and endpoint, but a disjoint asset: the library does not
+	// apply, so the report registers (fingerprint differs from the FP row).
+	disjointJSON := fmt.Sprintf(`{"vulnclass":"sqli","severity":"high","name":"Other host SQLi","summary":"GET https://other.lab.local/api/search?q=abc vulnerable to UNION SQLi","asset_ids":[%d]}`, disjoint)
+	if res := callGuardTool(t, ts.addFinding(), disjointJSON); res.IsError || strings.Contains(res.Flatten(), "false_positive_not_registered") {
+		t.Fatalf("disjoint asset must register, got: %s", res.Flatten())
+	}
+	if got := len(findingNodes(t, ts)); got != 2 {
+		t.Fatalf("expected 2 findings after disjoint-asset report, got %d", got)
 	}
 }

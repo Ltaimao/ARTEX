@@ -398,13 +398,22 @@ func withNodeID(ans DuplicateAnswer, existing []TriageCandidate) DuplicateAnswer
 // finding row are skipped, the rest ranked by relevance to the candidate (see
 // triageRelevant) and capped. Findings inherited from a directly related task are
 // kept — the agent sees them in list_findings too — and marked so the model knows
-// they are not this task's own.
+// they are not this task's own. A finding already judged a false positive is
+// never offered (P1 B3): the model must not be asked to merge into a finding
+// the operator rejected. The node payload mirrors the findings-table status on
+// every status change, so this stays current.
 func triageCandidates(nodes []*db.Node, in db.RecordFindingInput) []TriageCandidate {
 	usable := make([]*db.Node, 0, len(nodes))
 	for _, n := range nodes {
-		if n != nil && n.FindingID > 0 {
-			usable = append(usable, n)
+		if n == nil || n.FindingID <= 0 {
+			continue
 		}
+		var p map[string]any
+		_ = json.Unmarshal(n.Payload, &p)
+		if isFalsePositiveStatus(strField(p, "status")) {
+			continue
+		}
+		usable = append(usable, n)
 	}
 	sort.SliceStable(usable, func(i, j int) bool { return usable[i].ID > usable[j].ID })
 	out := make([]TriageCandidate, 0, triageMaxExisting)

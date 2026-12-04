@@ -718,3 +718,180 @@ func TestAddFindingFollowUpIntent(t *testing.T) {
 		t.Fatalf("missing source node: want ErrFindingOriginUnavailable, got %v", err)
 	}
 }
+
+// --- P1 B3: false-positive library lookup ---
+
+func fpFinding(t *testing.T, d *DB, taskID, nodeID int64, vulnclass string, assets []int64, status string) int64 {
+	t.Helper()
+	fid, err := d.AddFinding(taskID, nodeID, vulnclass, vulnclass+" finding", "high", "summary", "poc", "worker", assets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "" {
+		if _, err := d.SetFindingStatus(fid, status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return fid
+}
+
+func TestFindFalsePositive(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	defer d.Close()
+
+	tk, err := d.CreateTask("fp library test", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tk.ID)
+	es := d.Exploration(tk.ExplorationID)
+	nodeID, err := es.AddNode(KindFinding, map[string]any{"summary": "x", "severity": "high"}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fp := fpFinding(t, d, tk.ID, nodeID, "SQLi", []int64{7, 8}, FindingFalsePositive)
+	// A live (pending) finding with the same class and assets must NOT match.
+	fpFinding(t, d, tk.ID, nodeID, "SQLi", []int64{7, 8}, "")
+	defer d.DeleteFinding(fp)
+
+	// Same class (case-insensitive) + overlapping asset → match.
+	got, err := d.FindFalsePositive(tk.ID, "sqli", []int64{8, 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.ID != fp {
+		t.Fatalf("FindFalsePositive overlapping asset: got %+v, want finding %d", got, fp)
+	}
+
+	// Different class → no match.
+	got, err = d.FindFalsePositive(tk.ID, "XSS", []int64{8})
+	if err != nil || got != nil {
+		t.Fatalf("FindFalsePositive different class: got %+v err=%v, want nil", got, err)
+	}
+
+	// Same class but disjoint assets → no match.
+	got, err = d.FindFalsePositive(tk.ID, "SQLi", []int64{99})
+	if err != nil || got != nil {
+		t.Fatalf("FindFalsePositive disjoint assets: got %+v err=%v, want nil", got, err)
+	}
+
+	// Other task → no match.
+	got, err = d.FindFalsePositive(tk.ID+99999, "SQLi", []int64{8})
+	if err != nil || got != nil {
+		t.Fatalf("FindFalsePositive other task: got %+v err=%v, want nil", got, err)
+	}
+
+	// Empty inputs → nil, nil (fail-open callers treat as "no library hit").
+	for _, tc := range []struct {
+		taskID    int64
+		vulnclass string
+		assets    []int64
+	}{
+		{0, "SQLi", []int64{8}},
+		{tk.ID, "", []int64{8}},
+		{tk.ID, "SQLi", nil},
+	} {
+		got, err = d.FindFalsePositive(tc.taskID, tc.vulnclass, tc.assets)
+		if err != nil || got != nil {
+			t.Fatalf("FindFalsePositive(%+v): got %+v err=%v, want nil,nil", tc, got, err)
+		}
+	}
+}
+
+// --- P1 B2: compensation sweep query ---
+
+func TestListPendingUnverifiedFindings(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	defer d.Close()
+
+	tk, err := d.CreateTask("sweep query test", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tk.ID)
+	es := d.Exploration(tk.ExplorationID)
+	nodeID, err := es.AddNode(KindFinding, map[string]any{"summary": "x", "severity": "high"}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Old pending finding with no verification row: picked.
+	oldID, err := d.AddFinding(tk.ID, nodeID, "SQLi", "old", "high", "summary", "poc", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE findings SET created_at = now() - interval '2 hours' WHERE id=$1`, oldID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh pending finding: too young for a 1h threshold, picked by a 0s one.
+	freshID, err := d.AddFinding(tk.ID, nodeID, "XSS", "fresh", "high", "summary", "poc", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Old pending finding that already has a verification row: never re-swept.
+	verifiedID, err := d.AddFinding(tk.ID, nodeID, "SSRF", "has verification", "high", "summary", "poc", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE findings SET created_at = now() - interval '2 hours' WHERE id=$1`, verifiedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := d.CreateFindingVerification(t.Context(), verifiedID, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_verifications WHERE finding_id=$1)`, verifiedID)
+	})
+
+	// Confirmed finding: not pending, never picked.
+	confirmedID, err := d.AddFinding(tk.ID, nodeID, "LFI", "confirmed", "high", "summary", "poc", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE findings SET created_at = now() - interval '2 hours' WHERE id=$1`, confirmedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SetFindingStatus(confirmedID, FindingConfirmed); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	picked, err := d.ListPendingUnverifiedFindings(ctx, time.Hour, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[int64]bool{}
+	for _, f := range picked {
+		ids[f.ID] = true
+	}
+	if !ids[oldID] {
+		t.Fatalf("sweep(1h) missed old pending finding %d; picked %v", oldID, ids)
+	}
+	if ids[freshID] || ids[verifiedID] || ids[confirmedID] {
+		t.Fatalf("sweep(1h) picked wrong findings: fresh=%v verified=%v confirmed=%v", ids[freshID], ids[verifiedID], ids[confirmedID])
+	}
+
+	picked, err = d.ListPendingUnverifiedFindings(ctx, 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids = map[int64]bool{}
+	for _, f := range picked {
+		ids[f.ID] = true
+	}
+	if !ids[oldID] || !ids[freshID] {
+		t.Fatalf("sweep(0) missed findings: old=%v fresh=%v", ids[oldID], ids[freshID])
+	}
+	if ids[verifiedID] || ids[confirmedID] {
+		t.Fatalf("sweep(0) picked wrong findings: verified=%v confirmed=%v", ids[verifiedID], ids[confirmedID])
+	}
+}

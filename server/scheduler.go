@@ -24,6 +24,9 @@ type Scheduler struct {
 	s    *Server
 	pg   *db.DB
 	tick time.Duration
+
+	// lastVerifySweep throttles the P1 B2 compensation sweep (fireVerificationSweep).
+	lastVerifySweep time.Time
 }
 
 const (
@@ -127,6 +130,19 @@ func (sc *Scheduler) step() {
 	sc.fireTaskTimeouts(triggers)
 	sc.fireToolCalls(triggers)
 	sc.fireTaskCreates(triggers)
+	sc.fireVerificationSweep()
+}
+
+// fireVerificationSweep runs the P1 B2 compensation sweep at most once per
+// verificationSweepInterval: findings the on-finding trigger missed get a
+// verification session started. Throttled in memory; a restart resets the
+// throttle, which only re-runs a cheap, deduped sweep.
+func (sc *Scheduler) fireVerificationSweep() {
+	if time.Since(sc.lastVerifySweep) < verificationSweepInterval {
+		return
+	}
+	sc.lastVerifySweep = time.Now()
+	sc.s.sweepPendingVerifications()
 }
 
 // fireIntervals fires triggers whose interval has elapsed since last_fire.
@@ -332,7 +348,7 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 
 func findingTriggerContext(e db.TaskEvent) string {
 	return "\n\n[This run was triggered by a task finding]" +
-		agent.FrameTriggerData(fmt.Sprintf("Finding: [%s/%s] %s", e.VulnClass, e.Severity, e.Summary))
+		agent.FrameTriggerData(fmt.Sprintf("Finding: [%s/%s] %s (finding node id %d)", e.VulnClass, e.Severity, e.Summary, e.NodeID))
 }
 
 func goalTriggerContext(e db.TaskEvent) string {

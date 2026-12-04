@@ -33,6 +33,9 @@ VALUES(?, ?, ?, ?, ?)`, trafficID,
 	if w := request("POST", bindPath, fmt.Sprintf(`{"traffic_refs":[{"traffic_id":%q,"role":"proof"}]}`, trafficID)); w.Code != 200 {
 		t.Fatalf("bind: %d %s", w.Code, w.Body)
 	}
+	// P1 B6: the gate needs the finding confirmed first; this test
+	// exercises the CORS proof assess, not the gate.
+	confirmFinding(t, s, finding.FindingID)
 	msg, isErr := updateReport(t, s, finding.NodeID, `,"poe_level":3,"evidence_quotes":["cors proof body"]`)
 	if isErr || !strings.Contains(msg, "verification: unverified") {
 		t.Fatalf("unexpected result: err=%v %q", isErr, msg)

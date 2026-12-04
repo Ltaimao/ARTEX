@@ -92,8 +92,19 @@ func storedVerification(t *testing.T, s *Server, findingID int64) (status string
 	return
 }
 
+// confirmFinding moves a fixture finding to confirmed, which is what the P1
+// B6 report gate accepts. The S1 assess tests below exercise the receipt
+// check, not the gate, so they pre-confirm and assert on verification state.
+func confirmFinding(t *testing.T, s *Server, findingID int64) {
+	t.Helper()
+	if _, err := s.m.pg.SetFindingStatus(findingID, db.FindingConfirmed); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestVerificationNoBindingPOE4Unverified(t *testing.T) {
 	s, f, _ := verificationFixture(t, "")
+	confirmFinding(t, s, f.FindingID)
 	msg, isErr := updateReport(t, s, f.NodeID, `,"poe_level":4,"evidence_quotes":["x7"]`)
 	if isErr || !strings.Contains(msg, "verification: unverified - no proof traffic bound") {
 		t.Fatalf("unexpected result: err=%v %q", isErr, msg)
@@ -106,6 +117,7 @@ func TestVerificationNoBindingPOE4Unverified(t *testing.T) {
 
 func TestVerificationProofPOE3MissingQuoteUnverified(t *testing.T) {
 	s, f, _ := verificationFixture(t, "proof")
+	confirmFinding(t, s, f.FindingID)
 	msg, isErr := updateReport(t, s, f.NodeID, `,"poe_level":3,"evidence_quotes":["secret=999"]`)
 	if isErr || !strings.Contains(msg, "warning:") {
 		t.Fatalf("unexpected result: err=%v %q", isErr, msg)
@@ -118,6 +130,7 @@ func TestVerificationProofPOE3MissingQuoteUnverified(t *testing.T) {
 
 func TestVerificationProofPOE3ExactQuoteVerified(t *testing.T) {
 	s, f, _ := verificationFixture(t, "verification")
+	confirmFinding(t, s, f.FindingID)
 	// The quote differs from the body only in whitespace runs: it must still match.
 	msg, isErr := updateReport(t, s, f.NodeID, `,"poe_level":3,"evidence_quotes":["user admin:  x7"]`)
 	if isErr || !strings.Contains(msg, "verification: verified (POE L3)") {
@@ -131,6 +144,7 @@ func TestVerificationProofPOE3ExactQuoteVerified(t *testing.T) {
 
 func TestVerificationShortQuoteUnverified(t *testing.T) {
 	s, f, _ := verificationFixture(t, "proof")
+	confirmFinding(t, s, f.FindingID)
 	// "x7" is present in the body but below verificationMinQuoteRunes: it must not count.
 	msg, isErr := updateReport(t, s, f.NodeID, `,"poe_level":3,"evidence_quotes":["x7"]`)
 	if isErr || !strings.Contains(msg, "verification: unverified - evidence quote too short") {
@@ -144,6 +158,7 @@ func TestVerificationShortQuoteUnverified(t *testing.T) {
 
 func TestVerificationOldStyleCallUnverifiedWithoutError(t *testing.T) {
 	s, f, _ := verificationFixture(t, "proof")
+	confirmFinding(t, s, f.FindingID)
 	msg, isErr := updateReport(t, s, f.NodeID, "")
 	if isErr || !strings.Contains(msg, "verification: unverified") {
 		t.Fatalf("unexpected result: err=%v %q", isErr, msg)
@@ -156,6 +171,7 @@ func TestVerificationOldStyleCallUnverifiedWithoutError(t *testing.T) {
 
 func TestVerificationUnreadableStoreNotAssessedReportSaved(t *testing.T) {
 	s, f, _ := verificationFixture(t, "proof")
+	confirmFinding(t, s, f.FindingID)
 	// Remove the blobs behind the bound snapshot: the evidence store cannot open the body.
 	if err := os.RemoveAll(filepath.Join(s.m.dir, "evidence")); err != nil {
 		t.Fatal(err)
@@ -222,6 +238,9 @@ func TestUpdateFindingReportScopedToOwningTask(t *testing.T) {
 		t.Fatalf("load finding: %v %+v", err, stored)
 	}
 	ownerID := *stored.TaskID
+	// The P1 B6 report gate needs a confirmed (or verified) finding; the
+	// scope checks below are what this test exercises, not the gate.
+	confirmFinding(t, s, f.FindingID)
 
 	// The owning task may write its own finding.
 	ownCtx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: ownerID})
@@ -288,5 +307,92 @@ func TestUpdateFindingReportScopedToOwningTask(t *testing.T) {
 	triggeredForeign := agent.WithSourceTasks(context.Background(), []int64{foreignID})
 	if msg, isErr = reportCall(t, s, triggeredForeign, f.NodeID, "## triggered foreign report", ""); !isErr || !strings.Contains(msg, "belongs to another task") {
 		t.Fatalf("triggered foreign update not refused: err=%v %q", isErr, msg)
+	}
+}
+
+// --- P1 B6: the report gate. A report may only be written once the finding
+// is confirmed or its machine verification is verified; anything else is
+// refused with the current states named, and nothing is stored. ---
+
+func TestReportGateRefusesPendingUnverified(t *testing.T) {
+	s, f, _ := verificationFixture(t, "")
+	msg, isErr := updateReport(t, s, f.NodeID, "")
+	if !isErr {
+		t.Fatalf("pending+unverified report was accepted: %q", msg)
+	}
+	if !strings.Contains(msg, "not verified yet") || !strings.Contains(msg, "status=pending") || !strings.Contains(msg, "verification_status=unverified") {
+		t.Fatalf("gate error must name the current states: %q", msg)
+	}
+	if _, _, _, report := storedVerification(t, s, f.FindingID); report != "" {
+		t.Fatalf("refused report must not be stored, got %q", report)
+	}
+	// The finding itself is untouched by the refused write.
+	f2, err := s.m.pg.GetFinding(f.FindingID)
+	if err != nil || f2 == nil || f2.Status != db.FindingPending {
+		t.Fatalf("finding after refused write: %+v err=%v", f2, err)
+	}
+}
+
+func TestReportGateAllowsPendingVerified(t *testing.T) {
+	s, f, _ := verificationFixture(t, "")
+	if err := s.m.pg.SetFindingVerification(f.FindingID, db.VerificationVerified, 3, ""); err != nil {
+		t.Fatal(err)
+	}
+	msg, isErr := updateReport(t, s, f.NodeID, "")
+	if isErr {
+		t.Fatalf("pending+verified report was refused: %q", msg)
+	}
+	if _, _, _, report := storedVerification(t, s, f.FindingID); report == "" {
+		t.Fatal("pending+verified report was not stored")
+	}
+}
+
+func TestReportGateAllowsConfirmedUnverified(t *testing.T) {
+	s, f, _ := verificationFixture(t, "")
+	confirmFinding(t, s, f.FindingID)
+	msg, isErr := updateReport(t, s, f.NodeID, "")
+	if isErr {
+		t.Fatalf("confirmed+unverified report was refused: %q", msg)
+	}
+	if _, _, _, report := storedVerification(t, s, f.FindingID); report == "" {
+		t.Fatal("confirmed+unverified report was not stored")
+	}
+}
+
+func TestReportGateRefusesOtherStatuses(t *testing.T) {
+	for _, status := range []string{db.FindingInProgress, db.FindingResolved, db.FindingFalsePositive} {
+		t.Run(status, func(t *testing.T) {
+			s, f, _ := verificationFixture(t, "")
+			if _, err := s.m.pg.SetFindingStatus(f.FindingID, status); err != nil {
+				t.Fatal(err)
+			}
+			msg, isErr := updateReport(t, s, f.NodeID, "")
+			if !isErr || !strings.Contains(msg, "not verified yet") {
+				t.Fatalf("status %s: report not refused with the gate error: err=%v %q", status, isErr, msg)
+			}
+			if _, _, _, report := storedVerification(t, s, f.FindingID); report != "" {
+				t.Fatalf("status %s: refused report was stored: %q", status, report)
+			}
+		})
+	}
+}
+
+// A report write on an already-verified finding must not let the receipt
+// check un-verify it: the verifier's verdict and note survive the write,
+// and a still-verified assessment may only refine the PoE level.
+func TestReportWriteKeepsDecidedVerification(t *testing.T) {
+	s, f, _ := verificationFixture(t, "verification")
+	if err := s.m.pg.SetFindingVerification(f.FindingID, db.VerificationVerified, 3, "verifier note"); err != nil {
+		t.Fatal(err)
+	}
+	// No proof in this call: the assess would say unverified, but the
+	// decided state must stand and the report must still be saved.
+	msg, isErr := updateReport(t, s, f.NodeID, "")
+	if isErr {
+		t.Fatalf("report on a verified finding was refused: %q", msg)
+	}
+	status, poe, note, report := storedVerification(t, s, f.FindingID)
+	if status != db.VerificationVerified || poe != 3 || note != "verifier note" || report == "" {
+		t.Fatalf("decided state moved: status=%s poe=%d note=%q report=%q", status, poe, note, report)
 	}
 }

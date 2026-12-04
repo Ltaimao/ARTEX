@@ -501,8 +501,8 @@ func assetDisplayName(typ, domain, ip, url, appName, bundleID string) string {
 //     notes on RecordNotificationEventTx), so when notified=false the status change has
 //     already succeeded and the caller must not report an error for it.
 func (d *DB) SetFindingStatusWithNotify(ctx context.Context, id int64, status string) (from string, found bool, notified bool, err error) {
+	var changed bool
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		var changed bool
 		var txErr error
 		from, found, changed, notified, txErr = SetFindingStatusTx(ctx, tx, id, status)
 		if txErr != nil {
@@ -516,7 +516,25 @@ func (d *DB) SetFindingStatusWithNotify(ctx context.Context, id int64, status st
 	if err != nil {
 		return from, found, false, err
 	}
+	// P1 B5: marking a finding resolved starts one automatic retest. The
+	// retest is a derived action, so it runs after the status transaction
+	// commits and a failure to start it only logs — it must never roll the
+	// status change back. The run itself is dispatched by the server
+	// (patchFinding); the row created here is the durable request.
+	if found && changed && status == FindingResolved {
+		d.autoRetestOnResolved(ctx, id)
+	}
 	return from, found, notified, nil
+}
+
+// autoRetestOnResolved creates one retest for a newly resolved finding (P1 B5).
+// CreateFindingRetest dedupes against an already-running retest for the same
+// finding, so repeated resolutions never stack runs. Errors only log: the
+// status change already committed and must not be undone by a derived action.
+func (d *DB) autoRetestOnResolved(ctx context.Context, id int64) {
+	if _, _, _, err := d.CreateFindingRetest(ctx, id, "auto: status changed to resolved"); err != nil {
+		slog.Warn("[finding] auto-retest on resolved failed", "finding_id", id, "err", err)
+	}
 }
 
 // FindingStatusBatchResult is one id's outcome in a bulk status update.

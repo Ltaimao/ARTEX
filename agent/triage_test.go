@@ -308,3 +308,30 @@ func TestSetTriageMinConfidenceZeroRestoresDefault(t *testing.T) {
 		t.Fatal("0.5 must hit at the restored default")
 	}
 }
+
+// P1 B3: a finding already judged a false positive must never be offered to
+// triage as a duplicate candidate — the model cannot re-confirm it.
+func TestTriageCandidates_SkipsFalsePositiveFindings(t *testing.T) {
+	payload := func(name, status string) []byte {
+		m := map[string]any{"name": name, "vulnclass": "sqli", "severity": "high", "summary": name + " summary"}
+		if status != "" {
+			m["status"] = status
+		}
+		b, _ := json.Marshal(m)
+		return b
+	}
+	nodes := []*db.Node{
+		{ID: 10, Kind: db.KindFinding, Payload: payload("dismissed finding", "false_positive"), FindingID: 98},
+		{ID: 9, Kind: db.KindFinding, Payload: payload("live finding", "pending"), FindingID: 99},
+		{ID: 8, Kind: db.KindFinding, Payload: payload("no status yet", ""), FindingID: 100},
+	}
+	got := triageCandidates(nodes, db.RecordFindingInput{})
+	if len(got) != 2 {
+		t.Fatalf("want 2 candidates (the false_positive node skipped), got %d: %+v", len(got), got)
+	}
+	for _, c := range got {
+		if c.FindingID == 98 {
+			t.Fatalf("false_positive finding 98 must not be a triage candidate: %+v", got)
+		}
+	}
+}

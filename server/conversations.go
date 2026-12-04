@@ -547,7 +547,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			}
 			return
 		}
-		if r != nil && r.Status == "pending" {
+		if r != nil && (r.Status == "pending" || r.Status == "running") {
 			defer func() {
 				if ctx.Err() != nil {
 					finishStatus, finishReason = "stopped", "retest stopped or service shut down"
@@ -557,7 +557,43 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			if ctx.Err() != nil {
 				return
 			}
-			started, err := s.m.pg.StartFindingRetest(ctx, r.ID)
+			// A row that is already 'running' was claimed by its dispatcher
+			// (P1 B5 auto-retest); claim only a still-pending row here.
+			if r.Status == "pending" {
+				started, err := s.m.pg.StartFindingRetest(ctx, r.ID)
+				if err != nil {
+					finishReason = err.Error()
+					return
+				}
+				if !started {
+					return
+				}
+			}
+		}
+	}
+	if c.AgentKey == db.FindingVerificationAgentKey {
+		// Unlike a retest, a trigger-started verification has no row when the
+		// turn starts: the agent opens the session with its first tool call
+		// (get_finding_verification_context binds the row to this
+		// conversation, already 'running'). So the seal below re-reads the
+		// row when the turn ends instead of capturing it up front; a turn
+		// that never opened a session seals nothing. Sweep-started runs do
+		// have a pending row at turn start and are started here like retests.
+		defer func() {
+			v, err := s.m.pg.FindingVerificationForConversation(context.Background(), c.ID)
+			if err != nil || v == nil || (v.Status != "pending" && v.Status != "running") {
+				return
+			}
+			if ctx.Err() != nil {
+				finishStatus, finishReason = "stopped", "verification stopped or service shut down"
+			}
+			s.finishVerification(v.ID, finishStatus, finishReason)
+		}()
+		if v, err := s.m.pg.FindingVerificationForConversation(context.Background(), c.ID); err == nil && v != nil && v.Status == "pending" {
+			if ctx.Err() != nil {
+				return
+			}
+			started, err := s.m.pg.StartFindingVerification(ctx, v.ID)
 			if err != nil {
 				finishReason = err.Error()
 				return
@@ -655,6 +691,18 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 		gated = t.targetGate.Load()
 	}
 	s.queueMu.Lock()
+	// Lazily initialise the queues: New() sets them up, but a Server built
+	// bare (tests, or a future lightweight constructor) must not panic on
+	// its first trigger fire.
+	if s.triggerCfg == nil {
+		s.triggerCfg = map[string]triggerBehavior{}
+	}
+	if s.triggerQ == nil {
+		s.triggerQ = map[string][]triggeredRun{}
+	}
+	if s.triggerActive == nil {
+		s.triggerActive = map[string]int{}
+	}
 	s.triggerCfg[agentKey] = cfg
 	var sourceTaskIDs []int64
 	if taskID > 0 {

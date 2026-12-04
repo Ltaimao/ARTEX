@@ -43,6 +43,7 @@ func jsonResult(v any) (actool.Result, error) {
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
+	tools = append(tools, s.findingVerificationTools()...)
 	tools = append(tools, s.platformTools()...) // platform operation tools (create/edit skills/tools/MCP, for Auto)
 	custom, err := s.customTools()
 	if err != nil {
@@ -482,7 +483,7 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 // caller task fails closed.
 func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 	return wrTool("update_finding_report",
-		"Write/update the [detailed report] of a registered vulnerability (full Markdown text, replaces the old content wholesale). Pass as finding_id the id report_finding returned (the number in \"finding recorded: <id>\"). A report should cover: vulnerability overview, impact and harm, reproduction steps, evidence/PoC, and fix recommendations.",
+		"Write/update the [detailed report] of a registered vulnerability (full Markdown text, replaces the old content wholesale). Pass as finding_id the id report_finding returned (the number in \"finding recorded: <id>\"). A report should cover: vulnerability overview, impact and harm, reproduction steps, evidence/PoC, and fix recommendations. Only verified findings accept a report: the finding must be confirmed or verification_status verified first (a pending, unverified finding is refused — it gets its report after the verifier passes it).",
 		objSchema(map[string]any{
 			"finding_id":       map[string]any{"type": "integer", "description": "target vulnerability id (the id returned by report_finding)"},
 			"report":           strParam("full report text, Markdown format"),
@@ -532,6 +533,18 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if err := s.findingReportWritableByCaller(ctx, finding); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			// P1 B6 report gate: a detailed report is only written for a
+			// finding that has passed verification — either the human
+			// disposition reached confirmed (verifier verdict verified) or an
+			// independent check marked it verified (retest reproduced/fixed,
+			// S1). A pending, unverified finding has no formal report yet;
+			// the reporter run that fires on creation hits this gate and is
+			// re-triggered after verification (B7). The gate is a pre-write
+			// check only: the overwrite semantics of findings.report below
+			// are untouched.
+			if finding.Status != db.FindingConfirmed && finding.VerificationStatus != db.VerificationVerified {
+				return actool.Errorf(fmt.Sprintf("finding %d is not verified yet (status=%s, verification_status=%s): the detailed report can only be written after verification. A verifier verdict of verified moves a pending finding to confirmed; a retest conclusion of reproduced or fixed marks it verified. Do not write the report before that.", nodeID, finding.Status, finding.VerificationStatus)), nil
+			}
 			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -539,10 +552,25 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if n == 0 {
 				return notFound, nil
 			}
-			// The report is saved above; verification only decides the status. A
-			// downgrade is recorded and reported, never used to drop the report.
+			// The report is saved above; verification only decides the status.
+			// A receipt check must never move a machine state a verifier or
+			// retest already decided (P1 B6/B7): the reporter re-run that
+			// writes the report of a verified finding carries no proof of its
+			// own, and its empty assessment must not un-verify the finding.
+			// The assessed state is only applied while the current state is
+			// undecided. A still-verified assessment may refine the PoE
+			// level, keeping the verdict note.
 			status, note := s.assessFindingVerification(ctx, findingID, poe, a.EvidenceQuotes)
-			if err := s.m.pg.SetFindingVerification(findingID, status, poe, note); err != nil {
+			decided := finding.VerificationStatus == db.VerificationVerified || finding.VerificationStatus == db.VerificationFalsePositive
+			if decided {
+				if status == db.VerificationVerified && finding.VerificationStatus == db.VerificationVerified && poe > finding.PoELevel {
+					if err := s.m.pg.SetFindingVerification(findingID, status, poe, finding.VerificationNote); err != nil {
+						return actool.Errorf("report saved, but verification not recorded: " + err.Error()), nil
+					}
+					finding.PoELevel = poe
+				}
+				status, note, poe = finding.VerificationStatus, finding.VerificationNote, finding.PoELevel
+			} else if err := s.m.pg.SetFindingVerification(findingID, status, poe, note); err != nil {
 				return actool.Errorf("report saved, but verification not recorded: " + err.Error()), nil
 			}
 			msg := fmt.Sprintf("finding %d report updated (%d chars)\nverification: %s", nodeID, len(a.Report), status)

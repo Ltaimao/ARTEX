@@ -128,6 +128,44 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	return id, err
 }
 
+// FindFalsePositive returns the newest known false positive in the same task
+// with the same vulnerability class (case-insensitive) and at least one asset
+// in common with assetIDs (P1 B3: the false-positive library). It is the hard
+// pre-registration check in report_finding: a match means the candidate is a
+// shape the operator already judged not a defect, so it must not be filed
+// again. Returns nil, nil when no such row exists — including when the
+// candidate carries no asset to attribute (an asset-less false positive
+// cannot be matched reliably) or belongs to no task.
+func (d *DB) FindFalsePositive(taskID int64, vulnclass string, assetIDs []int64) (*DBFinding, error) {
+	if taskID <= 0 || strings.TrimSpace(vulnclass) == "" || len(assetIDs) == 0 {
+		return nil, nil
+	}
+	f := &DBFinding{}
+	var aidsJSON string
+	var taskIDOut, nodeID sql.NullInt64
+	err := d.QueryRow(`SELECT id, task_id, node_id, vulnclass, COALESCE(name,''), severity, COALESCE(status,'pending'), asset_ids, created_at
+		FROM findings
+		WHERE task_id=$1 AND status='false_positive' AND lower(vulnclass)=lower($2)
+		  AND asset_ids @> ANY($3::jsonb[])
+		ORDER BY created_at DESC LIMIT 1`,
+		taskID, vulnclass, assetIDContainments(assetIDs)).Scan(
+		&f.ID, &taskIDOut, &nodeID, &f.VulnClass, &f.Name, &f.Severity, &f.Status, &aidsJSON, &f.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if taskIDOut.Valid {
+		f.TaskID = &taskIDOut.Int64
+	}
+	if nodeID.Valid {
+		f.NodeID = &nodeID.Int64
+	}
+	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+	return f, nil
+}
+
 // findingSelectCols is the column list (with task_description join) every finding
 // list query selects, so scanFinding stays in sync across callers.
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,

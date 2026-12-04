@@ -317,6 +317,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
+		if err := s.seedFindingVerifier(); err != nil {
+			log.Printf("[verifier] seed: %v", err)
+		}
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
 		go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
@@ -2777,6 +2780,13 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		}
 		if !notified && from != *body.Status {
 			log.Printf("[notify] status-change event not registered finding=%d %s→%s (status was updated)", id, from, *body.Status)
+		}
+		// P1 B5: a finding just marked resolved gets one automatic retest
+		// run. The retest row was created by the status hook in the db
+		// layer; dispatch it here (the db layer cannot run conversations).
+		// A dispatch failure only logs — the status change already succeeded.
+		if from != *body.Status && *body.Status == db.FindingResolved {
+			s.startPendingRetestForFinding(r.Context(), id)
 		}
 	}
 	if body.ReportState != nil {
