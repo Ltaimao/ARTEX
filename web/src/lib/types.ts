@@ -565,6 +565,62 @@ export interface FindingGroupsPage {
   page_size: number;
 }
 
+// ---- Attack chains (finding_cases) ----
+// A case is one chain container inside one task; members are its ordered
+// steps (position + link_note). The backend bumps version on every member
+// mutation — callers must send the version they read (expected_version)
+// and reload on a 409.
+export interface FindingCase {
+  id: number;
+  task_id: number;
+  title: string;
+  description: string;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FindingCaseMember {
+  id: number;
+  case_id: number;
+  finding_id: number;
+  position: number;
+  link_note: string;
+  created_at: string;
+  // The detail response also embeds the raw finding row, but the panel
+  // resolves titles from the task findings list instead (same DTO as the
+  // findings table), so it is deliberately not typed here.
+}
+
+export interface FindingCaseWithMembers extends FindingCase {
+  members: FindingCaseMember[];
+}
+
+export interface FindingCasesPage {
+  items: FindingCase[];
+  total: number;
+}
+
+export interface SuggestedChainMember {
+  finding_id: number;
+  position: number;
+  title: string;
+  severity: Severity;
+  vulnclass: string;
+}
+
+export interface FindingChainSuggestion {
+  members: SuggestedChainMember[];
+  confidence: number; // 0..1
+  basis: "shared_intent" | "shared_asset" | "shared_intent_and_asset";
+  reasons: string[];
+}
+
+export interface FindingChainSuggestionsPage {
+  items: FindingChainSuggestion[];
+  total: number;
+}
+
 export interface FindingDeepenResponse {
   task_id: string;
   intent_id: string;

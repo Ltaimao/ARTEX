@@ -938,6 +938,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/exploration/findings/{id}", s.deleteFinding)
 	mux.HandleFunc("GET /api/tasks/{id}/finding-cases", s.listFindingCases)
 	mux.HandleFunc("POST /api/tasks/{id}/finding-cases", s.createFindingCase)
+	mux.HandleFunc("GET /api/tasks/{id}/finding-cases/suggestions", s.listFindingCaseSuggestions)
 	mux.HandleFunc("GET /api/tasks/{id}/finding-cases/{caseId}", s.getFindingCase)
 	mux.HandleFunc("PATCH /api/tasks/{id}/finding-cases/{caseId}", s.updateFindingCase)
 	mux.HandleFunc("DELETE /api/tasks/{id}/finding-cases/{caseId}", s.deleteFindingCase)
@@ -2654,7 +2655,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(s.findingsMarkdownWithChains(fs, now)))
 	case "md-zip":
 		path := filepath.Join(stage, "findings.zip")
-		if err := buildFindingsEvidenceZip(path, fs, stage, now); err != nil {
+		if err := buildFindingsEvidenceZip(path, fs, stage, now, s.findingChainsForExport(fs)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

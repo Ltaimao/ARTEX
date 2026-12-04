@@ -22,10 +22,9 @@ import (
 // fails with ErrFindingCaseVersionConflict and writes nothing.
 //
 // Membership is manual (operator builds the case, adds findings in order,
-// writes the link note between steps). No automatic chain is suggested from
-// exploration_edges: that graph has no finding->finding edges at all today
-// (only intent --yields--> finding), so a suggestion builder would be a
-// separate heuristic feature, not a cheap reuse.
+// writes the link note between steps). Automatic suggestions are a separate
+// read-only heuristic in db/finding_case_suggestions.go (SuggestFindingChains):
+// candidates only, never an automatic chain.
 
 var (
 	// ErrFindingCaseVersionConflict is returned when a member mutation is

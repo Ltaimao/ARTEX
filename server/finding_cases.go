@@ -319,12 +319,33 @@ func (s *Server) removeFindingCaseMember(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, 200, map[string]any{"version": version})
 }
 
-// findingsMarkdownWithChains renders the md-single export with attack
-// chains first (B9): chains intersecting the exported finding set are
-// presented ordered, the rest fall through to the severity list. On any
-// lookup failure it falls back to the plain rendering — the export must
-// never fail because of a chain lookup.
-func (s *Server) findingsMarkdownWithChains(fs []*db.DBFinding, now time.Time) string {
+// listFindingCaseSuggestions serves read-only chain candidates for a task
+// (P1 B4 follow-up 1): findings that already share a real link — the same
+// producing intent, a shared asset, or both — ordered best-first with the
+// reason attached. Suggestions never create a case; the operator builds
+// the chain by hand from the candidate.
+func (s *Server) listFindingCaseSuggestions(w http.ResponseWriter, r *http.Request) {
+	taskID, ok := findingCaseTaskID(w, r)
+	if !ok {
+		return
+	}
+	if !s.findingCaseTaskOr404(w, taskID) {
+		return
+	}
+	sugs, err := s.m.pg.SuggestFindingChains(taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"items": sugs, "total": len(sugs)})
+}
+
+// findingChainsForExport builds the report chains intersecting the exported
+// finding set (B9): cases from ListFindingCasesForFindings, restricted to
+// the exported findings, in position order. Nil when there is nothing to
+// present (or the lookup fails — the export must never fail because of a
+// chain lookup). Shared by the md-single and md-zip export paths.
+func (s *Server) findingChainsForExport(fs []*db.DBFinding) []report.FindingChain {
 	ids := make([]int64, 0, len(fs))
 	byID := make(map[int64]*db.DBFinding, len(fs))
 	for _, f := range fs {
@@ -333,7 +354,7 @@ func (s *Server) findingsMarkdownWithChains(fs []*db.DBFinding, now time.Time) s
 	}
 	cases, err := s.m.pg.ListFindingCasesForFindings(ids)
 	if err != nil || len(cases) == 0 {
-		return report.FindingsMarkdown(fs, now)
+		return nil
 	}
 	chains := make([]report.FindingChain, 0, len(cases))
 	for _, c := range cases {
@@ -347,5 +368,17 @@ func (s *Server) findingsMarkdownWithChains(fs []*db.DBFinding, now time.Time) s
 		}
 		chains = append(chains, ch)
 	}
-	return report.FindingsMarkdownWithChains(fs, chains, now)
+	return chains
+}
+
+// findingsMarkdownWithChains renders the md-single export with attack
+// chains first (B9): chains intersecting the exported finding set are
+// presented ordered, the rest fall through to the severity list. On any
+// lookup failure it falls back to the plain rendering — the export must
+// never fail because of a chain lookup.
+func (s *Server) findingsMarkdownWithChains(fs []*db.DBFinding, now time.Time) string {
+	if chains := s.findingChainsForExport(fs); len(chains) > 0 {
+		return report.FindingsMarkdownWithChains(fs, chains, now)
+	}
+	return report.FindingsMarkdown(fs, now)
 }

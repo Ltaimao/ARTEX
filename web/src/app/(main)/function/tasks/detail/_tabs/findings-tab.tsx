@@ -18,6 +18,7 @@ import { useStoredSortPreference } from "@/lib/sort-preference";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { FindingChainsSection } from "./chains-section";
 
 type FindingSortField = "time";
 
@@ -190,8 +191,9 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     });
 
   return (
-    <Card className="overflow-hidden py-0">
-      <CardContent className="px-0">
+    <div className="flex flex-col gap-4">
+      <Card className="overflow-hidden py-0">
+        <CardContent className="px-0">
         <div className="flex items-center border-b px-4 py-2 text-xs text-muted-foreground">
           <span className="min-w-0 flex-1">{t("Vulnerabilities")}</span>
           <button
@@ -225,7 +227,9 @@ export function FindingsTab({ taskId }: { taskId: string }) {
             {t("No confirmed findings yet for this task or its directly linked tasks.")}
           </p>
         )}
-      </CardContent>
-    </Card>
+        </CardContent>
+      </Card>
+      <FindingChainsSection taskId={taskId} findings={items.filter((f) => !f.inherited)} />
+    </div>
   );
 }

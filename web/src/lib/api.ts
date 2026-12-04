@@ -41,6 +41,10 @@ import type {
   ExplorationNodeQuery,
   Finding,
   FindingAssetTree,
+  FindingCase,
+  FindingCasesPage,
+  FindingCaseWithMembers,
+  FindingChainSuggestionsPage,
   FindingDeepenResponse,
   FindingGroupsPage,
   FindingQuery,
@@ -655,6 +659,54 @@ export const api = {
     p.set("limit", String(q.pageSize));
     return get<FindingGroupsPage>(`/exploration/findings/groups?${p.toString()}`);
   },
+  // ---- attack chains (finding_cases, per task) ----
+  // Member mutations carry expected_version; a stale version fails with
+  // 409 (ApiError.status === 409) and the caller reloads the case.
+  findingCases: (taskId: string) =>
+    get<FindingCasesPage>(`/tasks/${encodeURIComponent(taskId)}/finding-cases`).then((r) => r.items ?? []),
+  createFindingCase: (taskId: string, title: string, description: string) =>
+    post<FindingCase>(`/tasks/${encodeURIComponent(taskId)}/finding-cases`, { title, description }),
+  getFindingCase: (taskId: string, caseId: number) =>
+    get<FindingCaseWithMembers>(`/tasks/${encodeURIComponent(taskId)}/finding-cases/${caseId}`),
+  updateFindingCase: (taskId: string, caseId: number, title: string, description: string, expectedVersion: number) =>
+    patch<FindingCase>(`/tasks/${encodeURIComponent(taskId)}/finding-cases/${caseId}`, {
+      title,
+      description,
+      expected_version: expectedVersion,
+    }),
+  deleteFindingCase: (taskId: string, caseId: number) =>
+    del<{ deleted: boolean }>(`/tasks/${encodeURIComponent(taskId)}/finding-cases/${caseId}`),
+  addFindingCaseMember: (
+    taskId: string,
+    caseId: number,
+    findingId: number,
+    linkNote: string,
+    expectedVersion: number,
+    position?: number,
+  ) =>
+    post<{ member: { id: number }; version: number }>(
+      `/tasks/${encodeURIComponent(taskId)}/finding-cases/${caseId}/members`,
+      { finding_id: findingId, position: position ?? 0, link_note: linkNote, expected_version: expectedVersion },
+    ),
+  updateFindingCaseMember: (
+    taskId: string,
+    caseId: number,
+    findingId: number,
+    patch: { link_note?: string; position?: number },
+    expectedVersion: number,
+  ) =>
+    patch<{ version: number }>(
+      `/tasks/${encodeURIComponent(taskId)}/finding-cases/${caseId}/members/${findingId}`,
+      { ...patch, expected_version: expectedVersion },
+    ),
+  removeFindingCaseMember: (taskId: string, caseId: number, findingId: number, expectedVersion: number) =>
+    del<{ version: number }>(
+      `/tasks/${encodeURIComponent(taskId)}/finding-cases/${caseId}/members/${findingId}?expected_version=${expectedVersion}`,
+    ),
+  findingCaseSuggestions: (taskId: string) =>
+    get<FindingChainSuggestionsPage>(`/tasks/${encodeURIComponent(taskId)}/finding-cases/suggestions`).then(
+      (r) => r.items ?? [],
+    ),
   // findingAssetTree fetches the left-side tree of the "by asset" view: only assets with
   // findings and their ancestors, nodes carrying subtree aggregate counts. Not paginated — the tree is a navigation structure, fetched in one go.
   findingAssetTree: (q: Omit<FindingQuery, "page" | "pageSize">) =>

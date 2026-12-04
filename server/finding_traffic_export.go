@@ -15,16 +15,32 @@ import (
 	"github.com/Autumn-27/artex/report"
 )
 
-func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
+// writeFindingsEvidenceZip writes one .md per finding plus, when at least
+// one chain survives render-time filtering, a root attack-chains.md holding
+// the "Attack Chains" section (same ChainMarkdown the md-single export
+// prints, same chains from ListFindingCasesForFindings). A chain left with
+// fewer than two eligible steps dissolves and contributes nothing — its
+// findings are still in their per-finding files, so nothing is lost.
+// csv/json are untouched by this change.
+func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage string, now time.Time, chains []report.FindingChain) error {
 	zw := zip.NewWriter(out)
-	if err := writeFindingsZipEntries(zw, findings, stage, now); err != nil {
+	if err := writeFindingsZipEntries(zw, findings, stage, now, chains); err != nil {
 		zw.Close()
 		return err
 	}
 	return zw.Close()
 }
 
-func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
+func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time, chains []report.FindingChain) error {
+	if section := report.ChainMarkdown(chains); section != "" {
+		w, err := zw.Create("attack-chains.md")
+		if err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, "# Attack Chains\n\n"+section); err != nil {
+			return err
+		}
+	}
 	store := evidence.New(nil, nil, stage) // private export copy; not subject to GC
 	used := map[string]int{}
 	for _, f := range findings {
@@ -89,12 +105,12 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 	return nil
 }
 
-func buildFindingsEvidenceZip(path string, findings []*db.DBFinding, stage string, now time.Time) error {
+func buildFindingsEvidenceZip(path string, findings []*db.DBFinding, stage string, now time.Time, chains []report.FindingChain) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	writeErr := writeFindingsEvidenceZip(f, findings, stage, now)
+	writeErr := writeFindingsEvidenceZip(f, findings, stage, now, chains)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
