@@ -385,16 +385,32 @@ function ToolBlock({
   const ToolIcon = toolName === "Bash" ? Terminal : Wrench;
   const running = !result;
   const ok = !!result && !result.is_error;
+  // ask_operator pauses the intent to wait for the operator; the pause
+  // interrupts the in-flight tool call, so its result arrives as an error
+  // ("tool execution interrupted"). That is a successful handoff, not a
+  // failure — render it as paused instead of failed.
+  const pausedForOperator =
+    toolName === "ask_operator" &&
+    !!result?.is_error &&
+    /tool execution interrupted/i.test(result?.summary ?? "");
   const statusTone = running
     ? "text-muted-foreground"
-    : ok
-      ? "text-emerald-600 dark:text-emerald-400"
-      : "text-red-600 dark:text-red-400";
+    : pausedForOperator
+      ? "text-amber-600 dark:text-amber-400"
+      : ok
+        ? "text-emerald-600 dark:text-emerald-400"
+        : "text-red-600 dark:text-red-400";
   const rawCmd =
     use && use.summary.startsWith(toolName) ? use.summary.slice(toolName.length).trimStart() : (use?.summary ?? "");
   const cmd = toolInputText(toolName, rawCmd);
   // status only — the full result lives behind the expand ([Output]), not previewed inline
-  const statusText = running ? t("Running…") : ok ? "✓" : t("✕ Failed");
+  const statusText = running
+    ? t("Running…")
+    : pausedForOperator
+      ? t("Paused — waiting for operator")
+      : ok
+        ? "✓"
+        : t("✕ Failed");
 
   // key over the seqs we'd load; changes when the result (or command) arrives.
   const detailKey = `${use?.seq ?? ""}:${result?.seq ?? ""}`;

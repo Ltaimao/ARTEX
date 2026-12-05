@@ -485,6 +485,25 @@ func (b *DockerBackend) proxyCACertBind(ctx context.Context, caCert string) (str
 	return host + ":" + dest + ":ro", true
 }
 
+// panelPathBind returns the read-write bind mount that exposes the task's
+// own directory inside the worker at its panel path
+// (/app/data/tasks/<id>), alongside the /workspace mount of the same
+// directory. Workers address deliverables by their panel path — the path
+// the panel, the task description and the acceptance flow all use — but
+// inside the worker only /workspace existed, so every verification or copy
+// step that used the panel path failed with FileNotFoundError (task 6 #61,
+// task 8 #96). Mounting the same directory a second time at its panel path
+// makes both spellings work with no worker-side change.
+//
+// Only this task's own directory is mounted, never the workspace root or
+// any other task's directory, so a worker still cannot see other tasks'
+// data or any other panel data. The destination is built from
+// WorkspaceRoot (DefaultWorkspaceRoot), never hardcoded, so it tracks the
+// configured panel path.
+func (b *DockerBackend) panelPathBind(ctx context.Context, taskID string) string {
+	return b.hostTaskDir(ctx, taskID) + ":" + b.localTaskDir(taskID) + ":rw"
+}
+
 // ensureTask creates (or reuses) the per-task proxy and worker containers.
 // caCert is the recording proxy's CA cert path carried by the exec's own
 // environment (CURL_CA_BUNDLE, non-empty only when traffic capture is on);
@@ -614,7 +633,14 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		// can verify HTTPS through the MITM proxy. Without this mount the
 		// injected CURL_CA_BUNDLE points at a path that does not exist
 		// inside the worker and every TLS request fails with curl exit 77.
-		binds := []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"}
+		// The task directory is also mounted at its panel path (see
+		// panelPathBind), so the /app/data/tasks/<id> paths the panel and
+		// the acceptance flow use work inside the worker exactly as
+		// /workspace does.
+		binds := []string{
+			b.hostTaskDir(ctx, taskID) + ":/workspace:rw",
+			b.panelPathBind(ctx, taskID),
+		}
 		caMounted := false
 		if caOK {
 			binds = append(binds, caBind)

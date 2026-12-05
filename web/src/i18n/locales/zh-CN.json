@@ -1682,6 +1682,7 @@
   "Paused {count}": "已暂停 {count} 项",
   "Paused {count} tasks": "已暂停 {count} 个任务",
   "Paused or terminal tasks can be archived from the current task list.": "暂停或终态任务可从当前任务列表归档。",
+  "Paused — waiting for operator": "已暂停，等待操作员",
   "Peak RPM": "每分钟请求数峰值",
   "Pending": "待处理",
   "Pending ({count})": "待处理（{count}）",

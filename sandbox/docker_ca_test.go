@@ -76,3 +76,41 @@ func TestProxyCACertBind(t *testing.T) {
 		}
 	})
 }
+
+// TestPanelPathBind covers the second worker mount that exposes the task's
+// own directory at its panel path (/app/data/tasks/<id>) alongside
+// /workspace. Regression test: before the fix the worker container had no
+// /app/data/tasks at all, so any verification or copy step that used the
+// panel path failed with FileNotFoundError (task 6 #61, task 8 #96).
+func TestPanelPathBind(t *testing.T) {
+	ctx := context.Background()
+	wsData := t.TempDir()
+	wsRoot := filepath.Join(wsData, "tasks")
+	hostData := t.TempDir()
+	hostTasks := filepath.Join(hostData, "tasks")
+	be := NewDockerBackend(DockerConfig{
+		WorkspaceRoot:     wsRoot,
+		HostWorkspaceRoot: hostTasks,
+	})
+
+	t.Run("mounts only this task's own directory read-write", func(t *testing.T) {
+		got := be.panelPathBind(ctx, "8")
+		want := filepath.Join(hostTasks, "8") + ":" + filepath.Join(wsRoot, "8") + ":rw"
+		if got != want {
+			t.Fatalf("bind = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("destination is the panel path, never hardcoded", func(t *testing.T) {
+		got := be.panelPathBind(ctx, "123")
+		if got != filepath.Join(hostTasks, "123")+":"+filepath.Join(wsRoot, "123")+":rw" {
+			t.Fatalf("bind = %q, want panel path under WorkspaceRoot", got)
+		}
+		// The destination must be exactly this task's directory: no
+		// workspace root, no other task's directory, no parent.
+		dest := filepath.Join(wsRoot, "123")
+		if dest == wsRoot || filepath.Dir(dest) != wsRoot {
+			t.Fatalf("destination %q escapes the task's own directory", dest)
+		}
+	})
+}
