@@ -191,6 +191,16 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 		return false
 	}
 	for _, suffix := range p.Domains {
+		// An explicit "*" scope entry is the operator-approved marker for
+		// unrestricted public-internet egress: it allows any domain. It does
+		// NOT weaken SSRF protection — literal IP targets still require
+		// ScopeCIDRs, and domains resolving only to private/IMDS/IPv6
+		// addresses are still denied by ResolveAndCheck/CheckURL. Asset
+		// interception rules (.gov/.edu etc.) are enforced by a separate
+		// layer (the target/asset gate), never by this policy.
+		if suffix == "*" {
+			return true
+		}
 		if h == suffix || strings.HasSuffix(h, "."+suffix) {
 			return true
 		}
