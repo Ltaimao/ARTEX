@@ -40,6 +40,11 @@ type taskContainers struct {
 	proxyID   string
 	netName   string
 	scopeHash string
+	// caMounted records whether the worker container was created with the
+	// recording proxy's CA cert mounted (see proxyCACertBind). A worker
+	// created while capture was off is recreated on the next exec that
+	// carries a CA path, so it never keeps failing TLS with curl exit 77.
+	caMounted bool
 	// cleanupMu serializes Kill and Delete for this task. A pause racing a
 	// delete must not interleave two cleanup sequences over the same IDs.
 	cleanupMu sync.Mutex
@@ -438,7 +443,47 @@ func scopeFingerprint(domains, cidrs []string) string {
 	return strings.Join(d, ",") + "|" + strings.Join(c, ",")
 }
 
-func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string) (*taskContainers, error) {
+// proxyCACertBind returns the read-only bind mount that exposes the recording
+// proxy's CA cert inside the worker at exactly the path the panel injects into
+// Bash (CURL_CA_BUNDLE et al. via proxyEnv), or ("", false) when there is no
+// CA cert to expose. The mount condition is the injection condition itself:
+// caCert is non-empty only when traffic capture is on, and it arrives here
+// from the exec's own environment, so the runner never needs its own copy of
+// the panel's traffic setting.
+//
+// The host source is derived from the host workspace root (same base as the
+// task mount); the destination is the injected path itself, so it can never
+// drift from what curl reads. Only the single cert file is mounted, never
+// the _ca directory — it holds the CA private key, which the worker must
+// never see.
+func (b *DockerBackend) proxyCACertBind(ctx context.Context, caCert string) (string, bool) {
+	caCert = strings.TrimSpace(caCert)
+	if caCert == "" {
+		return "", false
+	}
+	dest := filepath.Clean(caCert)
+	// The destination must be the panel-side CA path under the workspace
+	// base; anything else is not the recording proxy's cert. Refuse and
+	// fail closed rather than mounting an unexpected file into the worker.
+	want := filepath.Join(filepath.Dir(b.cfg.WorkspaceRoot), "traffic", "_ca", "mitmproxy-ca-cert.pem")
+	if dest != want {
+		log.Printf("[runner] refusing to mount unexpected CA cert path %q (want %q)", dest, want)
+		return "", false
+	}
+	host := filepath.Join(filepath.Dir(b.resolveHostWorkspaceRoot(ctx)), "traffic", "_ca", "mitmproxy-ca-cert.pem")
+	if st, err := os.Stat(host); err != nil || st.IsDir() {
+		log.Printf("[runner] CA cert %q not usable on host: %v", host, err)
+		return "", false
+	}
+	return host + ":" + dest + ":ro", true
+}
+
+// ensureTask creates (or reuses) the per-task proxy and worker containers.
+// caCert is the recording proxy's CA cert path carried by the exec's own
+// environment (CURL_CA_BUNDLE, non-empty only when traffic capture is on);
+// when it is set, the worker is created with the cert mounted read-only at
+// that exact path, and a worker created without it is recreated.
+func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, caCert string) (*taskContainers, error) {
 	b.mu.Lock()
 	tc := b.tasks[taskID]
 	b.mu.Unlock()
@@ -447,6 +492,11 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	proxyName := "artex-egress-" + taskID
 	workerName := "artex-worker-" + taskID
 	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
+
+	// Resolve the CA bind once per call: the mount condition is the
+	// injection condition (caCert non-empty), and the bind is only usable
+	// when the host file exists at the expected path.
+	caBind, caOK := b.proxyCACertBind(ctx, caCert)
 
 	if tc != nil && tc.scopeHash == sh {
 		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
@@ -458,6 +508,17 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		if !workerOK && tc.workerID != "" {
 			b.removeContainer(ctx, tc.workerID)
 			tc.workerID = ""
+		}
+		// A worker created while capture was off has no CA mount; if this
+		// exec carries a usable CA bind, drop the worker so it is
+		// recreated with the mount below instead of failing every TLS
+		// request with curl exit 77. /workspace is a host bind mount,
+		// so task state survives the recreation.
+		if workerOK && caOK && !tc.caMounted {
+			b.removeContainer(ctx, tc.workerID)
+			tc.workerID = ""
+			tc.caMounted = false
+			workerOK = false
 		}
 		if proxyOK && workerOK {
 			return tc, nil
@@ -541,6 +602,17 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		b.removeContainer(ctx, workerName)
 		proxyURL := fmt.Sprintf("http://%s:%d", proxyName, DefaultProxyPort)
 		socksURL := fmt.Sprintf("socks5h://%s:%d", proxyName, DefaultSocksPort)
+		// The recording proxy's CA cert is mounted read-only at the exact
+		// path the agent injects into Bash, so curl and other TLS clients
+		// can verify HTTPS through the MITM proxy. Without this mount the
+		// injected CURL_CA_BUNDLE points at a path that does not exist
+		// inside the worker and every TLS request fails with curl exit 77.
+		binds := []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"}
+		caMounted := false
+		if caOK {
+			binds = append(binds, caBind)
+			caMounted = true
+		}
 		workerSpec := map[string]any{
 			"Image":      b.cfg.WorkerImage,
 			"Cmd":        []string{"/usr/local/bin/artex-exec-wrap", "--init"},
@@ -576,7 +648,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 					"/tmp":       "rw,noexec,nosuid,size=512m",
 					"/home/exec": fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
 				},
-				"Binds":       []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
+				"Binds":       binds,
 				"NetworkMode": netName,
 			},
 		}
@@ -589,6 +661,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 			return nil, err
 		}
 		tc.workerID = wid
+		tc.caMounted = caMounted
 	}
 
 	b.mu.Lock()
@@ -601,7 +674,11 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
-	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs)
+	// The CA cert path is the exec's own CURL_CA_BUNDLE value: the panel
+	// injects it into Bash only when traffic capture is on, so it is the
+	// runner-side view of the injection condition. ensureTask mounts the
+	// cert into the worker at exactly this path.
+	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, strings.TrimSpace(req.Env["CURL_CA_BUNDLE"]))
 	if err != nil {
 		return ExecResponse{}, err
 	}

@@ -504,7 +504,7 @@ func TestDockerBackendRecreatesDeadWorker(t *testing.T) {
 		scopeHash: scopeFingerprint(nil, nil),
 	}
 
-	tc, err := b.ensureTask(context.Background(), "tdead", nil, nil)
+	tc, err := b.ensureTask(context.Background(), "tdead", nil, nil, "")
 	if err != nil {
 		t.Fatalf("ensureTask failed: %v", err)
 	}
