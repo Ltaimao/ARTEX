@@ -19,13 +19,28 @@
 # - nuclei's own resolver cannot resolve single-label hostnames (it queries
 #   public resolvers and loses the race to Docker DNS, then skips the target
 #   as "unresponsive permanently"), so the host is resolved with getent first
-#   and nuclei is pointed at the IP, with the original Host header preserved
-#   (-H "Host: <name>").
+#   and nuclei is pointed at the IP.
+#   Do NOT re-add a -H "Host: <name>" override: measured 2026-12-06, it
+#   breaks detection — dvwa-default-login and http-missing-security-headers
+#   return 0 hits with it and fire without it (nuclei already sets Host
+#   from the template/URL; the extra -H produces a duplicate Host header
+#   and Apache answers 400). The IP URL alone is sufficient for DVWA
+#   (default vhost). Name-based vhosts behind a shared IP are a known
+#   limitation of the IP-URL path; the hostname-URL fallback (getent
+#   fails in task workers) keeps the Host header intact there.
 # - httpx needs an explicit port in the URL (http://dvwa/ fails,
 #   http://dvwa:80/ works).
 # - nuclei templates are baked into the worker image at
 #   $HOME/nuclei-templates; -update-templates is only a fallback because the
 #   egress proxy blocks github.com from task workers.
+# - Through the egress proxy, nuclei finishes ~98% of its requests in
+#   ~10-15 s and then stalls ~140 s on a handful of straggler requests
+#   (same scan direct takes 8 s for 297 templates, 130 s full; via proxy
+#   156 s for 297 templates, independent of -timeout/-retries/-ni and of
+#   IP-vs-hostname/-r). Hits are written to the JSONL incrementally, so each
+#   nuclei call is wrapped in `timeout` (300 s main scan, 120 s generic
+#   fuzzers) to bound the stall; a timeout keeps the hits found so far and
+#   is reported as truncated=... in the summary line.
 #
 # Measured on DVWA (nuclei v3.11.1, templates v10.5.4, -c 25):
 #   full scan      130s  24 hits (11,734 templates loaded)
@@ -241,11 +256,9 @@ done < "$TECHS_FILE"
 
 # --- Resolve the host to an IP for nuclei (see header notes). ---
 SCAN_URL=$NORM_URL
-HOST_ARGS=""
 RESOLVED=$(getent hosts "$UHOST" 2>/dev/null | awk '{print $1; exit}')
 if [ -n "$RESOLVED" ] && [ "$RESOLVED" != "$UHOST" ]; then
     SCAN_URL="$SCHEME://$RESOLVED:$UPORT$UPATH"
-    HOST_ARGS="-H Host: $UHOST"
 fi
 
 count_templates() {
@@ -264,8 +277,26 @@ count_templates() {
     fi
 }
 
+# run_nuclei <timeout_s> <tag> <nuclei args...>: bounded nuclei run. Exit
+# 124 (timeout) is NOT fatal — hits are already in the output file — it only
+# marks TRUNCATED. Any other non-zero exit fails the scan.
+TRUNCATED="none"
+run_nuclei() {
+    TO_S=$1; TO_TAG=$2; shift 2
+    # shellcheck disable=SC2086
+    timeout "$TO_S" nuclei "$@" > /dev/null 2>>"$OUT.nuclei.err"
+    RC=$?
+    if [ $RC -eq 124 ]; then
+        echo "nuclei-fp-scan: nuclei hit the ${TO_S}s bound ($TO_TAG); keeping hits found so far" >&2
+        TRUNCATED=$TO_TAG
+        return 0
+    fi
+    return $RC
+}
+
 # --- Run nuclei: filtered (tech tags + generic checks + generic fuzzers),
 # --- or full when the fingerprint came back empty. ---
+: > "$OUT.nuclei.err"
 if [ "$TAG_LIST" = " " ]; then
     MODE=full
     TAGS_CSV="all"
@@ -273,7 +304,7 @@ if [ "$TAG_LIST" = " " ]; then
     TEMPLATES=$(count_templates "")
     S1=$(date +%s)
     # shellcheck disable=SC2086
-    nuclei -u "$SCAN_URL" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS $HOST_ARGS "$@" > /dev/null 2>"$OUT.nuclei.err" || {
+    run_nuclei 300 full -u "$SCAN_URL" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
         echo "NUCLEI_FP_SCAN mode=error tags=all techs=none templates=$TEMPLATES duration_s=$(( $(date +%s) - START )) hits=0 output=$OUT error=nuclei-failed" >&2
         exit 1
     }
@@ -291,7 +322,7 @@ else
     TEMPLATES=$((T1 + T2))
     S1=$(date +%s)
     # shellcheck disable=SC2086
-    nuclei -u "$SCAN_URL" -tags "$TAGS_CSV" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS $HOST_ARGS "$@" > /dev/null 2>"$OUT.nuclei.err" || {
+    run_nuclei 300 run1 -u "$SCAN_URL" -tags "$TAGS_CSV" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
         echo "NUCLEI_FP_SCAN mode=error tags=$TAGS_CSV techs=$TECHS_CSV templates=$TEMPLATES duration_s=$(( $(date +%s) - START )) hits=0 output=$OUT error=nuclei-failed" >&2
         exit 1
     }
@@ -300,7 +331,7 @@ else
     TDIR_ARGS=""
     for d in $GENERIC_DIRS; do TDIR_ARGS="$TDIR_ARGS -t $TPL_DIR/$d"; done
     # shellcheck disable=SC2086
-    nuclei -u "$SCAN_URL" -tags "$VULN_CSV" $TDIR_ARGS -jsonl -o "$GEN_OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS $HOST_ARGS "$@" > /dev/null 2>>"$OUT.nuclei.err" || true
+    run_nuclei 120 run2 -u "$SCAN_URL" -tags "$VULN_CSV" $TDIR_ARGS -jsonl -o "$GEN_OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || true
     if [ -s "$GEN_OUT" ]; then cat "$GEN_OUT" >> "$OUT"; fi
     rm -f "$GEN_OUT"
     E1=$(date +%s)
@@ -310,5 +341,5 @@ fi
 HITS=0
 [ -f "$OUT" ] && HITS=$(wc -l < "$OUT" | tr -d ' ')
 DUR=$(( $(date +%s) - START ))
-echo "NUCLEI_FP_SCAN mode=$MODE tags=$TAGS_CSV techs=$TECHS_CSV templates=$TEMPLATES duration_s=$DUR scan_s=$SCAN_S hits=$HITS output=$OUT"
+echo "NUCLEI_FP_SCAN mode=$MODE tags=$TAGS_CSV techs=$TECHS_CSV templates=$TEMPLATES duration_s=$DUR scan_s=$SCAN_S hits=$HITS truncated=$TRUNCATED output=$OUT"
 exit 0
