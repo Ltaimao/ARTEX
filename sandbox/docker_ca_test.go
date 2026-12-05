@@ -14,21 +14,29 @@ import (
 // with curl exit 77.
 func TestProxyCACertBind(t *testing.T) {
 	ctx := context.Background()
+	// WorkspaceRoot is the panel-side tasks dir; the CA cert lives at
+	// <parent>/traffic/_ca/mitmproxy-ca-cert.pem, which the runner sees
+	// through its own read-only mount of the single file (see the
+	// artex-runner volumes in docker-compose.yml). The test reproduces
+	// that layout under temp dirs.
+	wsData := t.TempDir()
+	wsRoot := filepath.Join(wsData, "tasks")
+	destCert := filepath.Join(wsData, "traffic", "_ca", "mitmproxy-ca-cert.pem")
+	if err := os.MkdirAll(filepath.Dir(destCert), 0o755); err != nil {
+		t.Fatalf("mkdir dest _ca: %v", err)
+	}
+	if err := os.WriteFile(destCert, []byte("dummy cert"), 0o644); err != nil {
+		t.Fatalf("write dest cert: %v", err)
+	}
 	hostData := t.TempDir()
 	hostTasks := filepath.Join(hostData, "tasks")
 	hostCert := filepath.Join(hostData, "traffic", "_ca", "mitmproxy-ca-cert.pem")
-	if err := os.MkdirAll(filepath.Dir(hostCert), 0o755); err != nil {
-		t.Fatalf("mkdir host _ca: %v", err)
-	}
-	if err := os.WriteFile(hostCert, []byte("dummy cert"), 0o644); err != nil {
-		t.Fatalf("write host cert: %v", err)
-	}
 	be := NewDockerBackend(DockerConfig{
-		WorkspaceRoot:     "/app/data/tasks",
+		WorkspaceRoot:     wsRoot,
 		HostWorkspaceRoot: hostTasks,
 	})
 
-	caCert := "/app/data/traffic/_ca/mitmproxy-ca-cert.pem"
+	caCert := destCert
 
 	t.Run("mounts single cert file read-only", func(t *testing.T) {
 		got, ok := be.proxyCACertBind(ctx, caCert)
@@ -50,8 +58,8 @@ func TestProxyCACertBind(t *testing.T) {
 	t.Run("unexpected path is refused", func(t *testing.T) {
 		for _, p := range []string{
 			"/etc/ssl/certs/ca-certificates.crt",
-			"/app/data/traffic/_ca/other.pem",
-			"/app/data/traffic/_ca/mitmproxy-ca.pem",
+			filepath.Join(wsData, "traffic", "_ca", "other.pem"),
+			filepath.Join(wsData, "traffic", "_ca", "mitmproxy-ca.pem"),
 		} {
 			if _, ok := be.proxyCACertBind(ctx, p); ok {
 				t.Fatalf("path %q must be refused", p)
@@ -59,12 +67,12 @@ func TestProxyCACertBind(t *testing.T) {
 		}
 	})
 
-	t.Run("missing host file mounts nothing", func(t *testing.T) {
-		if err := os.Remove(hostCert); err != nil {
-			t.Fatalf("remove host cert: %v", err)
+	t.Run("missing file mounts nothing", func(t *testing.T) {
+		if err := os.Remove(destCert); err != nil {
+			t.Fatalf("remove dest cert: %v", err)
 		}
 		if _, ok := be.proxyCACertBind(ctx, caCert); ok {
-			t.Fatalf("missing host cert must not mount")
+			t.Fatalf("missing cert must not mount")
 		}
 	})
 }

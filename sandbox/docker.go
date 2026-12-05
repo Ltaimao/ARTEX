@@ -456,6 +456,13 @@ func scopeFingerprint(domains, cidrs []string) string {
 // drift from what curl reads. Only the single cert file is mounted, never
 // the _ca directory — it holds the CA private key, which the worker must
 // never see.
+//
+// Existence is checked against the destination path, not the host path:
+// the runner runs inside a container and cannot see host paths, but it
+// mounts the single cert file read-only at this same path (see the
+// artex-runner volumes in docker-compose.yml), so the check reads the very
+// file the daemon will bind into the worker. If the runner is ever run
+// without that mount, the check fails closed and no bind is added.
 func (b *DockerBackend) proxyCACertBind(ctx context.Context, caCert string) (string, bool) {
 	caCert = strings.TrimSpace(caCert)
 	if caCert == "" {
@@ -470,11 +477,11 @@ func (b *DockerBackend) proxyCACertBind(ctx context.Context, caCert string) (str
 		log.Printf("[runner] refusing to mount unexpected CA cert path %q (want %q)", dest, want)
 		return "", false
 	}
-	host := filepath.Join(filepath.Dir(b.resolveHostWorkspaceRoot(ctx)), "traffic", "_ca", "mitmproxy-ca-cert.pem")
-	if st, err := os.Stat(host); err != nil || st.IsDir() {
-		log.Printf("[runner] CA cert %q not usable on host: %v", host, err)
+	if st, err := os.Stat(dest); err != nil || st.IsDir() {
+		log.Printf("[runner] CA cert %q not usable: %v", dest, err)
 		return "", false
 	}
+	host := filepath.Join(filepath.Dir(b.resolveHostWorkspaceRoot(ctx)), "traffic", "_ca", "mitmproxy-ca-cert.pem")
 	return host + ":" + dest + ":ro", true
 }
 
