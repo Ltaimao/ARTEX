@@ -147,7 +147,8 @@ func (r *FindingRetest) InitialMessage() string {
 	return msg
 }
 
-func (d *DB) ListFindingRetests(findingID int64) ([]*FindingRetest, error) {	rows, err := d.Query(`SELECT `+retestCols+` FROM finding_retests WHERE finding_id=$1 ORDER BY id DESC`, findingID)
+func (d *DB) ListFindingRetests(findingID int64) ([]*FindingRetest, error) {
+	rows, err := d.Query(`SELECT `+retestCols+` FROM finding_retests WHERE finding_id=$1 ORDER BY id DESC`, findingID)
 	if err != nil {
 		return nil, err
 	}

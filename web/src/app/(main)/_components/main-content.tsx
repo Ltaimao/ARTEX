@@ -77,9 +77,7 @@ export function MainContent({ children }: { children: ReactNode }) {
 
   const updateBanner = latest ? (
     <div className="flex shrink-0 items-center justify-center gap-2 border-b bg-muted/50 px-4 py-1 text-xs">
-      <span>
-        {t("{version} is available. See the release notes.", { version: latest })}
-      </span>
+      <span>{t("{version} is available. See the release notes.", { version: latest })}</span>
       <button
         type="button"
         aria-label={t("Dismiss update notice")}

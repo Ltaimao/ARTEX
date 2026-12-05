@@ -172,7 +172,7 @@ func TestFindingCaseSuggestionsRouteWinsOverCaseID(t *testing.T) {
 	}
 	var got struct {
 		Items []*db.FindingChainSuggestion `json:"items"`
-		Total int                         `json:"total"`
+		Total int                          `json:"total"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)

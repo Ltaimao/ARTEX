@@ -1,4 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>ARTEX</title>
   <rect x="24" y="24" width="464" height="464" rx="96" fill="#334155"/>
   <rect x="150" y="150" width="212" height="212" rx="48" fill="#64748b"/>
   <rect x="298" y="298" width="48" height="48" rx="20" fill="#94a3b8"/>

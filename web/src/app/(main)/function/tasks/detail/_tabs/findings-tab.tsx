@@ -18,6 +18,7 @@ import { useStoredSortPreference } from "@/lib/sort-preference";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
 import { FindingChainsSection } from "./chains-section";
 
 type FindingSortField = "time";
@@ -194,39 +195,39 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     <div className="flex flex-col gap-4">
       <Card className="overflow-hidden py-0">
         <CardContent className="px-0">
-        <div className="flex items-center border-b px-4 py-2 text-xs text-muted-foreground">
-          <span className="min-w-0 flex-1">{t("Vulnerabilities")}</span>
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 outline-none focus-visible:underline"
-            aria-label={
-              sortPreference.direction === "asc"
-                ? t("Discovery time currently ascending, click to toggle sort direction")
-                : t("Discovery time currently descending, click to toggle sort direction")
-            }
-            onClick={() =>
-              setSortPreference((current) => ({
-                field: "time",
-                direction: current.direction === "asc" ? "desc" : "asc",
-              }))
-            }
-          >
-            <span>{t("Discovery time")}</span>
-            {sortPreference.direction === "asc" ? (
-              <ArrowUpIcon className="size-3.5" />
-            ) : (
-              <ArrowDownIcon className="size-3.5" />
-            )}
-          </button>
-        </div>
-        {items.map((f) => (
-          <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />
-        ))}
-        {items.length === 0 && (
-          <p className="px-4 py-8 text-center text-sm text-muted-foreground">
-            {t("No confirmed findings yet for this task or its directly linked tasks.")}
-          </p>
-        )}
+          <div className="flex items-center border-b px-4 py-2 text-xs text-muted-foreground">
+            <span className="min-w-0 flex-1">{t("Vulnerabilities")}</span>
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 outline-none focus-visible:underline"
+              aria-label={
+                sortPreference.direction === "asc"
+                  ? t("Discovery time currently ascending, click to toggle sort direction")
+                  : t("Discovery time currently descending, click to toggle sort direction")
+              }
+              onClick={() =>
+                setSortPreference((current) => ({
+                  field: "time",
+                  direction: current.direction === "asc" ? "desc" : "asc",
+                }))
+              }
+            >
+              <span>{t("Discovery time")}</span>
+              {sortPreference.direction === "asc" ? (
+                <ArrowUpIcon className="size-3.5" />
+              ) : (
+                <ArrowDownIcon className="size-3.5" />
+              )}
+            </button>
+          </div>
+          {items.map((f) => (
+            <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />
+          ))}
+          {items.length === 0 && (
+            <p className="px-4 py-8 text-center text-sm text-muted-foreground">
+              {t("No confirmed findings yet for this task or its directly linked tasks.")}
+            </p>
+          )}
         </CardContent>
       </Card>
       <FindingChainsSection taskId={taskId} findings={items.filter((f) => !f.inherited)} />

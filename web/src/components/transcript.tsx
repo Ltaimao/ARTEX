@@ -390,9 +390,7 @@ function ToolBlock({
   // ("tool execution interrupted"). That is a successful handoff, not a
   // failure — render it as paused instead of failed.
   const pausedForOperator =
-    toolName === "ask_operator" &&
-    !!result?.is_error &&
-    /tool execution interrupted/i.test(result?.summary ?? "");
+    toolName === "ask_operator" && !!result?.is_error && /tool execution interrupted/i.test(result?.summary ?? "");
   const statusTone = running
     ? "text-muted-foreground"
     : pausedForOperator

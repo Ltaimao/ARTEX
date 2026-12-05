@@ -21,9 +21,10 @@ const FindingVerificationAgentKey = "verifier"
 // values (verified / unverified / blocked / not_assessed / false_positive):
 //   - verified:       this run observed the original vulnerability's key behavior.
 //   - not_reproduced: the trigger conditions were confirmed present and do not
-//                     reproduce the claimed behavior.
+//     reproduce the claimed behavior.
 //   - inconclusive:   neither evidence bar was met; what blocked the check is
-//                     recorded instead of a verdict on the finding.
+//     recorded instead of a verdict on the finding.
+//
 // FinishFindingVerification maps a completed verdict onto findings.status
 // (pending-only) and findings.verification_status; see there.
 const (
@@ -276,14 +277,15 @@ func (d *DB) RecordFindingVerification(ctx context.Context, conversationID int64
 // human disposition that already moved on, and never flipping status against
 // a decided machine state):
 //   - verified:       machine state → verified (only from unverified /
-//                     not_assessed / blocked); pending findings → confirmed.
+//     not_assessed / blocked); pending findings → confirmed.
 //   - not_reproduced: machine state → false_positive (same guard); pending
-//                     findings → false_positive (enters the false-positive
-//                     library B3 reads).
+//     findings → false_positive (enters the false-positive
+//     library B3 reads).
 //   - inconclusive:   nothing is downgraded; the note is recorded only while
-//                     the machine state is still undecided, so an earlier
-//                     verified/false_positive is never overwritten by a later
-//                     inconclusive run.
+//     the machine state is still undecided, so an earlier
+//     verified/false_positive is never overwritten by a later
+//     inconclusive run.
+//
 // A replay must not overwrite a later manual triage decision: sealing an
 // already-terminal row is a no-op.
 func (d *DB) FinishFindingVerification(id int64, status, reason string) error {

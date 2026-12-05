@@ -695,10 +695,10 @@ export const api = {
     patchBody: { link_note?: string; position?: number },
     expectedVersion: number,
   ) =>
-    patch<{ version: number }>(
-      `/tasks/${encodeURIComponent(taskId)}/finding-cases/${caseId}/members/${findingId}`,
-      { ...patchBody, expected_version: expectedVersion },
-    ),
+    patch<{ version: number }>(`/tasks/${encodeURIComponent(taskId)}/finding-cases/${caseId}/members/${findingId}`, {
+      ...patchBody,
+      expected_version: expectedVersion,
+    }),
   removeFindingCaseMember: (taskId: string, caseId: number, findingId: number, expectedVersion: number) =>
     del<{ version: number }>(
       `/tasks/${encodeURIComponent(taskId)}/finding-cases/${caseId}/members/${findingId}?expected_version=${expectedVersion}`,

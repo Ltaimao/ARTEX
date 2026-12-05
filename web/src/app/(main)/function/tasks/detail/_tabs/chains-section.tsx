@@ -297,10 +297,10 @@ export function FindingChainsSection({ taskId, findings }: { taskId: string; fin
               <div key={i} className="mb-2 border-b pb-2 last:mb-0 last:border-b-0 last:pb-0">
                 <div className="flex flex-wrap items-center gap-2 text-sm">
                   <Badge variant="outline">{basisLabel(sug.basis)}</Badge>
-                  <Badge variant="outline">{t("Confidence {confidence}%", { confidence: Math.round(sug.confidence * 100) })}</Badge>
-                  <span className="min-w-0 flex-1 truncate">
-                    {sug.members.map((m) => m.title).join(" → ")}
-                  </span>
+                  <Badge variant="outline">
+                    {t("Confidence {confidence}%", { confidence: Math.round(sug.confidence * 100) })}
+                  </Badge>
+                  <span className="min-w-0 flex-1 truncate">{sug.members.map((m) => m.title).join(" → ")}</span>
                   <Button
                     size="sm"
                     variant="outline"
@@ -326,13 +326,24 @@ export function FindingChainsSection({ taskId, findings }: { taskId: string; fin
         {cases.map((c) => (
           <div key={c.id} className="border-b last:border-b-0">
             <div className="flex w-full items-center gap-2 py-2 text-sm">
-              <button type="button" onClick={() => toggle(c.id)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-                <ChevronRightIcon className={cn("size-4 shrink-0 text-muted-foreground transition-transform", expandedId === c.id && "rotate-90")} />
+              <button
+                type="button"
+                onClick={() => toggle(c.id)}
+                className="flex min-w-0 flex-1 items-center gap-2 text-left"
+              >
+                <ChevronRightIcon
+                  className={cn(
+                    "size-4 shrink-0 text-muted-foreground transition-transform",
+                    expandedId === c.id && "rotate-90",
+                  )}
+                />
                 <span className="truncate font-medium">{c.title}</span>
                 {c.id === detail?.id && (
                   <Badge variant="outline">{t("{count} steps", { count: detail.members.length })}</Badge>
                 )}
-                <Badge variant="outline">{t("Version {version}", { version: c.id === detail?.id ? detail.version : c.version })}</Badge>
+                <Badge variant="outline">
+                  {t("Version {version}", { version: c.id === detail?.id ? detail.version : c.version })}
+                </Badge>
               </button>
               <Button
                 size="sm"
@@ -368,7 +379,11 @@ export function FindingChainsSection({ taskId, findings }: { taskId: string; fin
                               placeholder={t("Link note (optional)")}
                               aria-label={t("Link note (optional)")}
                             />
-                            <Button size="sm" disabled={busy === `note-${m.finding_id}`} onClick={() => void saveNote(m.finding_id)}>
+                            <Button
+                              size="sm"
+                              disabled={busy === `note-${m.finding_id}`}
+                              onClick={() => void saveNote(m.finding_id)}
+                            >
                               {t("Save note")}
                             </Button>
                             <Button size="sm" variant="ghost" onClick={() => setEditingNote(null)}>
@@ -376,7 +391,9 @@ export function FindingChainsSection({ taskId, findings }: { taskId: string; fin
                             </Button>
                           </div>
                         ) : (
-                          m.link_note && <div className="mt-0.5 text-xs text-muted-foreground italic">{m.link_note}</div>
+                          m.link_note && (
+                            <div className="mt-0.5 text-xs text-muted-foreground italic">{m.link_note}</div>
+                          )
                         )}
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
