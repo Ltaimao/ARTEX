@@ -76,11 +76,23 @@ RUN chmod 0755 /usr/local/bin/artex-exec-wrap
 # templates plus the generic web checks (full scan is the fallback when no
 # fingerprint is found). Templates are baked in: a task worker reaches the
 # target only through the egress proxy, which blocks github.com, so
-# nuclei -update-templates can never work at runtime.
+# a template update can never work at runtime.
+# Template survival fix (2026-12-06): live worker-11's
+# /home/exec/nuclei-templates ended up EMPTY even though the image baked
+# it in (most likely a nuclei update attempt wiped it first, then the
+# re-download failed behind the egress proxy). So the templates are
+# baked a SECOND time as a root-owned, read-only copy at
+# /opt/nuclei-templates-baked, which the worker user (10001) cannot
+# delete or overwrite; nuclei-fp-scan uses that copy exclusively
+# ($NUCLEI_TEMPLATES, default /opt/nuclei-templates-baked) and never
+# attempts an update. The writable $HOME copy is kept for parity.
 COPY scripts/nuclei-fp-scan.sh /usr/local/bin/nuclei-fp-scan
 RUN chmod 0755 /usr/local/bin/nuclei-fp-scan && \
     git clone --depth 1 https://github.com/projectdiscovery/nuclei-templates /home/exec/nuclei-templates && \
-    chown -R 10001:10001 /home/exec/nuclei-templates
+    chown -R 10001:10001 /home/exec/nuclei-templates && \
+    cp -a /home/exec/nuclei-templates /opt/nuclei-templates-baked && \
+    chown -R root:root /opt/nuclei-templates-baked && \
+    chmod -R a-w /opt/nuclei-templates-baked
 
 USER 10001:10001
 WORKDIR /workspace

@@ -30,9 +30,20 @@
 #   fails in task workers) keeps the Host header intact there.
 # - httpx needs an explicit port in the URL (http://dvwa/ fails,
 #   http://dvwa:80/ works).
-# - nuclei templates are baked into the worker image at
-#   $HOME/nuclei-templates; -update-templates is only a fallback because the
-#   egress proxy blocks github.com from task workers.
+# - nuclei templates are baked into the worker image twice: the writable
+#   copy at $HOME/nuclei-templates and a root-owned read-only copy at
+#   /opt/nuclei-templates-baked. This script uses ONLY the baked copy
+#   (via $NUCLEI_TEMPLATES, default /opt/nuclei-templates-baked) and
+#   passes it to every nuclei call with -t — it never relies on nuclei's
+#   default template directory. Template updates are NEVER attempted at
+#   runtime: the egress proxy blocks github.com from task workers, so an
+#   update can never succeed — and nuclei's update wipes the template
+#   directory first, so a failed update destroys the baked templates
+#   (seen live 2026-12-05/06: worker-11's $HOME/nuclei-templates ended
+#   up empty, and every scan then failed with no-nuclei-templates).
+#   Missing/few templates are a loud fatal error at startup, never a
+#   silent retry: the script counts *.yaml under $TPL_DIR and exits 2
+#   unless there are at least 10,000.
 # - Through the egress proxy, nuclei finishes ~98% of its requests in
 #   ~10-15 s and then stalls ~140 s on a handful of straggler requests
 #   (same scan direct takes 8 s for 297 templates, 130 s full; via proxy
@@ -99,17 +110,21 @@ if [ -z "$UPORT" ]; then
 fi
 NORM_URL="$SCHEME://$UHOST:$UPORT$UPATH"
 
-# --- Templates must exist (baked into the image; update is a fallback). ---
-TPL_DIR=${NUCLEI_TEMPLATES:-$HOME/nuclei-templates}
-tpl_present() {
-    [ -d "$TPL_DIR" ] && find "$TPL_DIR" -name '*.yaml' -print -quit 2>/dev/null | grep -q .
-}
-if ! tpl_present; then
-    echo "nuclei-fp-scan: templates missing at $TPL_DIR, running nuclei -update-templates..." >&2
-    nuclei -update-templates -silent 2>&1 | tail -2 >&2 || true
+# --- Templates must exist (baked into the image, root-owned read-only).
+# NEVER attempt a template update here: the egress proxy blocks
+# github.com, so it can never succeed, and nuclei wipes the template
+# directory before re-downloading — a failed update destroys the baked
+# templates (live 2026-12-05/06: worker-11's template dir ended up
+# empty). Missing or suspiciously few templates are a loud fatal error.
+TPL_DIR=${NUCLEI_TEMPLATES:-/opt/nuclei-templates-baked}
+TPL_MIN=10000
+TPL_COUNT=0
+if [ -d "$TPL_DIR" ]; then
+    TPL_COUNT=$(find "$TPL_DIR" -name '*.yaml' 2>/dev/null | wc -l | tr -d ' ')
 fi
-if ! tpl_present; then
-    echo "NUCLEI_FP_SCAN mode=error tags=none techs=none templates=0 duration_s=0 hits=0 output=$OUT error=no-nuclei-templates" >&2
+if [ "$TPL_COUNT" -lt "$TPL_MIN" ]; then
+    echo "nuclei-fp-scan: FATAL: only $TPL_COUNT nuclei templates at $TPL_DIR (need >= $TPL_MIN); baked templates missing or wiped — not attempting any update (egress blocks github.com)" >&2
+    echo "NUCLEI_FP_SCAN mode=error tags=none techs=none templates=$TPL_COUNT duration_s=0 hits=0 output=$OUT error=no-nuclei-templates" >&2
     exit 2
 fi
 
@@ -263,6 +278,8 @@ fi
 
 count_templates() {
     # $1 = tags csv (empty = all); $2... = template dirs relative to $TPL_DIR.
+    # Always points nuclei at $TPL_DIR explicitly with -t; never relies on
+    # nuclei's default template directory.
     CTAGS=$1
     shift
     if [ "$#" -gt 0 ]; then
@@ -271,9 +288,9 @@ count_templates() {
         # shellcheck disable=SC2086
         nuclei -tags "$CTAGS" $TDIR_ARGS -tl -silent -duc 2>/dev/null | wc -l
     elif [ -n "$CTAGS" ]; then
-        nuclei -tags "$CTAGS" -tl -silent -duc 2>/dev/null | wc -l
+        nuclei -tags "$CTAGS" -t "$TPL_DIR" -tl -silent -duc 2>/dev/null | wc -l
     else
-        nuclei -tl -silent -duc 2>/dev/null | wc -l
+        nuclei -t "$TPL_DIR" -tl -silent -duc 2>/dev/null | wc -l
     fi
 }
 
@@ -304,7 +321,7 @@ if [ "$TAG_LIST" = " " ]; then
     TEMPLATES=$(count_templates "")
     S1=$(date +%s)
     # shellcheck disable=SC2086
-    run_nuclei 300 full -u "$SCAN_URL" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
+    run_nuclei 300 full -u "$SCAN_URL" -t "$TPL_DIR" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
         echo "NUCLEI_FP_SCAN mode=error tags=all techs=none templates=$TEMPLATES duration_s=$(( $(date +%s) - START )) hits=0 output=$OUT error=nuclei-failed" >&2
         exit 1
     }
@@ -322,7 +339,7 @@ else
     TEMPLATES=$((T1 + T2))
     S1=$(date +%s)
     # shellcheck disable=SC2086
-    run_nuclei 300 run1 -u "$SCAN_URL" -tags "$TAGS_CSV" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
+    run_nuclei 300 run1 -u "$SCAN_URL" -t "$TPL_DIR" -tags "$TAGS_CSV" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
         echo "NUCLEI_FP_SCAN mode=error tags=$TAGS_CSV techs=$TECHS_CSV templates=$TEMPLATES duration_s=$(( $(date +%s) - START )) hits=0 output=$OUT error=nuclei-failed" >&2
         exit 1
     }
