@@ -9,7 +9,10 @@
 #    (misconfig/exposure/default-login) and the generic fuzz templates
 #    (http/vulnerabilities/generic + http/fuzzing x xss/sqli/lfi/rce/ssti/ssrf).
 # 3. Falls back to a FULL nuclei scan when no fingerprint is found, so a
-#    missed fingerprint can never silently drop coverage.
+#    missed fingerprint can never silently drop coverage. The fallback is on
+#    by default; set NUCLEI_FP_NO_FULL_FALLBACK=1 to skip it instead (the
+#    scan then reports mode=skipped, hits=0 and exits 0 — the caller decides
+#    what an un-fingerprinted target means; a skipped scan proves nothing).
 # 4. Prints one NUCLEI_FP_SCAN summary line (mode/tags/templates/duration/hits).
 #
 # Worker-network notes (measured 2026-12-05 against DVWA):
@@ -124,7 +127,7 @@ if [ -d "$TPL_DIR" ]; then
 fi
 if [ "$TPL_COUNT" -lt "$TPL_MIN" ]; then
     echo "nuclei-fp-scan: FATAL: only $TPL_COUNT nuclei templates at $TPL_DIR (need >= $TPL_MIN); baked templates missing or wiped — not attempting any update (egress blocks github.com)" >&2
-    echo "NUCLEI_FP_SCAN mode=error tags=none techs=none templates=$TPL_COUNT duration_s=0 hits=0 output=$OUT error=no-nuclei-templates" >&2
+    echo "NUCLEI_FP_SCAN mode=error tags=none techs=none templates=$TPL_COUNT duration_s=0 scan_s=0 hits=0 output=$OUT error=no-nuclei-templates" >&2
     exit 2
 fi
 
@@ -315,6 +318,13 @@ run_nuclei() {
 # --- or full when the fingerprint came back empty. ---
 : > "$OUT.nuclei.err"
 if [ "$TAG_LIST" = " " ]; then
+    if [ -n "${NUCLEI_FP_NO_FULL_FALLBACK:-}" ]; then
+        # Full-scan fallback switched off: no fingerprint, no scan. Report
+        # skipped (not an error) so the caller can fail open to manual/LLM
+        # work instead of treating an unscanned target as clean.
+        echo "NUCLEI_FP_SCAN mode=skipped tags=none techs=none templates=$TPL_COUNT duration_s=$(( $(date +%s) - START )) scan_s=0 hits=0 truncated=none output=$OUT error=no-fingerprint-full-fallback-off" >&2
+        exit 0
+    fi
     MODE=full
     TAGS_CSV="all"
     TECHS_CSV="none"
@@ -322,7 +332,7 @@ if [ "$TAG_LIST" = " " ]; then
     S1=$(date +%s)
     # shellcheck disable=SC2086
     run_nuclei 300 full -u "$SCAN_URL" -t "$TPL_DIR" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
-        echo "NUCLEI_FP_SCAN mode=error tags=all techs=none templates=$TEMPLATES duration_s=$(( $(date +%s) - START )) hits=0 output=$OUT error=nuclei-failed" >&2
+        echo "NUCLEI_FP_SCAN mode=error tags=all techs=none templates=$TEMPLATES duration_s=$(( $(date +%s) - START )) scan_s=0 hits=0 output=$OUT error=nuclei-failed" >&2
         exit 1
     }
     E1=$(date +%s)
@@ -340,7 +350,7 @@ else
     S1=$(date +%s)
     # shellcheck disable=SC2086
     run_nuclei 300 run1 -u "$SCAN_URL" -t "$TPL_DIR" -tags "$TAGS_CSV" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
-        echo "NUCLEI_FP_SCAN mode=error tags=$TAGS_CSV techs=$TECHS_CSV templates=$TEMPLATES duration_s=$(( $(date +%s) - START )) hits=0 output=$OUT error=nuclei-failed" >&2
+        echo "NUCLEI_FP_SCAN mode=error tags=$TAGS_CSV techs=$TECHS_CSV templates=$TEMPLATES duration_s=$(( $(date +%s) - START )) scan_s=0 hits=0 output=$OUT error=nuclei-failed" >&2
         exit 1
     }
     # Generic fuzz templates: tiny directories, vuln-class tags only.

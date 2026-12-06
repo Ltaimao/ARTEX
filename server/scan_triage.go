@@ -1,0 +1,445 @@
+// Efficiency item 2 (§3.1 triage-first): deterministic pre-LLM scan gate.
+//
+// Design decision — the gate sits in startTaskEngine, BEFORE createGoals,
+// which is the first LLM call in the task bootstrap path:
+//
+//	launchTask → admitTask → startAdmittedTask (bootstrap) → startTaskEngine
+//	  → [SCAN TRIAGE GATE] → createGoals (LLM) → engine.Run → plannerLoop (LLM)
+//
+// The gate is deterministic, not a prompt: it runs nuclei-fp-scan (the item-1
+// fingerprint-first script) inside the task's own worker container through
+// the sandbox Exec API, with no LLM call anywhere on the path. That is the
+// only way to meet the spec's "clean target = 0 LLM tokens": by the time
+// the planner or any worker runs, the goal-decomposition LLM call has
+// already happened, so a gate inside the LLM loop can only reduce tokens,
+// never reach zero.
+//
+// Verdicts:
+//   - shortlist non-empty → record a scan_triage fact (shortlist + the
+//     triage.jsonl path in /workspace) and continue to the normal LLM flow.
+//     The item-1 prompt block already tells the worker "if a teammate
+//     already recorded nuclei results for this target, do not re-run the
+//     scan", so the fact node is the handoff; no prompt change is needed.
+//   - shortlist empty after a scan that ran to completion (filtered or
+//     full, truncated=none) → record the fact, close any open seed intents,
+//     settle the task to done, and return without ever calling the LLM.
+//     Lesson extraction on the terminal transition is pure SQL (db/lessons.go),
+//     so the clean path genuinely costs 0 LLM tokens.
+//   - anything else (scan error, truncated scan, no fingerprint with the
+//     full-scan fallback switched off, no parseable target, sandbox
+//     unavailable, gate disabled) → fail open to the normal LLM flow.
+//     A truncated scan cannot prove a target clean, so it never completes
+//     a task.
+//
+// The full-scan fallback is the item-1 script's own behaviour (no
+// fingerprint → full scan). It is on by default; setting
+// ARTEX_TRIAGE_FULL_FALLBACK=0 passes NUCLEI_FP_NO_FULL_FALLBACK=1 to the
+// script, which then reports mode=skipped and the gate fails open to the
+// LLM flow. The whole gate can be switched off with ARTEX_SCAN_TRIAGE=0.
+//
+// Template constraint (from the item-1a fix): the script uses only the
+// root-owned read-only baked copy at /opt/nuclei-templates-baked and fails
+// fast (exit 2) when fewer than 10,000 templates are present. $HOME copies
+// are invisible in task workers (sandbox/docker.go mounts a 128MB tmpfs
+// over /home/exec), so the gate never depends on them.
+
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sandbox"
+)
+
+const (
+	// scanTriageFactSubtype tags kind=fact nodes written by this gate.
+	scanTriageFactSubtype = "scan_triage"
+
+	// scanTriageOutputFile is the nuclei JSONL the scan writes into the
+	// task workspace (/workspace in the worker = dataDir/tasks/<id> on the
+	// panel host). The LLM loop ingests it from there when the task
+	// proceeds; the fact node carries the same path.
+	scanTriageOutputFile = "triage.jsonl"
+	// scanTriageSummaryFile / scanTriageReportFile are written next to it
+	// by the panel (best effort; the fact node is the durable record).
+	scanTriageSummaryFile = "triage-summary.json"
+	scanTriageReportFile  = "triage-report.md"
+
+	// scanTriageExecTimeoutMS bounds one Exec call. Worst case through the
+	// egress proxy: fingerprint (httpx 90s + whatweb 120s) + template
+	// counts + run1 300s + run2 120s ≈ 11 min; 15 min leaves headroom.
+	// A timeout here fails the gate open, it never completes a task.
+	scanTriageExecTimeoutMS = 900000
+
+	// scanTriageMaxShortlist caps how many hits the fact node carries.
+	// The full list stays in triage.jsonl in the workspace.
+	scanTriageMaxShortlist = 100
+)
+
+// scanTriageHit is one nuclei finding, reduced to what the LLM loop needs
+// to decide whether the target is worth its time.
+type scanTriageHit struct {
+	TemplateID string `json:"template_id"`
+	Name       string `json:"name,omitempty"`
+	Severity   string `json:"severity,omitempty"`
+	Matched    string `json:"matched,omitempty"`
+}
+
+// scanTriageResult is the parsed outcome of one triage scan.
+type scanTriageResult struct {
+	Mode      string          `json:"mode"`
+	Tags      string          `json:"tags,omitempty"`
+	Techs     string          `json:"techs,omitempty"`
+	Templates int             `json:"templates"`
+	DurationS int             `json:"duration_s"`
+	ScanS     int             `json:"scan_s"`
+	Hits      int             `json:"hits"`
+	Truncated string          `json:"truncated,omitempty"`
+	Output    string          `json:"output,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	Target    string          `json:"target"`
+	Shortlist []scanTriageHit `json:"shortlist,omitempty"`
+}
+
+// scanTriageVerdict is what the gate decides from a parsed scan result.
+type scanTriageVerdict string
+
+const (
+	// scanTriageProceed continues to goal decomposition / the LLM loop.
+	scanTriageProceed scanTriageVerdict = "proceed"
+	// scanTriageCompleteClean settles the task to done with 0 LLM tokens.
+	scanTriageCompleteClean scanTriageVerdict = "complete_clean"
+)
+
+// nucleiFPScanSummaryRe parses the one NUCLEI_FP_SCAN summary line the
+// script prints (stdout on success, stderr on error/skipped). scan_s is
+// optional: the pre-item-2 error summaries omit it.
+var nucleiFPScanSummaryRe = regexp.MustCompile(
+	`NUCLEI_FP_SCAN mode=(\S+) tags=(\S+) techs=(\S+) templates=(\d+) duration_s=(\d+)(?: scan_s=(\d+))? hits=(\d+) truncated=(\S+) output=(\S+)(?: error=(\S+))?`)
+
+func parseNucleiFPScanSummary(out string) (scanTriageResult, bool) {
+	m := nucleiFPScanSummaryRe.FindStringSubmatch(out)
+	if m == nil {
+		return scanTriageResult{}, false
+	}
+	atoi := func(s string) int {
+		n, _ := strconv.Atoi(s)
+		return n
+	}
+	return scanTriageResult{
+		Mode:      m[1],
+		Tags:      m[2],
+		Techs:     m[3],
+		Templates: atoi(m[4]),
+		DurationS: atoi(m[5]),
+		ScanS:     atoi(m[6]),
+		Hits:      atoi(m[7]),
+		Truncated: m[8],
+		Output:    m[9],
+		Error:     m[10],
+	}, true
+}
+
+// decideScanTriage maps a parsed scan result to a verdict. Only a scan
+// that ran to completion with zero hits proves a target clean.
+func decideScanTriage(r scanTriageResult) scanTriageVerdict {
+	if r.Mode == "" || r.Mode == "error" || r.Mode == "skipped" || r.Error != "" {
+		return scanTriageProceed
+	}
+	if r.Hits > 0 {
+		return scanTriageProceed
+	}
+	if r.Truncated != "" && r.Truncated != "none" {
+		// A scan cut short by its time bound may have missed hits.
+		return scanTriageProceed
+	}
+	if r.Mode == "filtered" || r.Mode == "full" {
+		return scanTriageCompleteClean
+	}
+	return scanTriageProceed
+}
+
+// scanTriageEnabled reports whether the gate is on. Default on; the
+// ARTEX_SCAN_TRIAGE=0 kill-switch restores the pre-triage bootstrap flow.
+func scanTriageEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_SCAN_TRIAGE"))) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
+}
+
+// scanTriageFullFallbackOn reports whether a target with no fingerprint
+// gets the full nuclei scan as a fallback. Default on (the item-1 script
+// behaviour); off passes NUCLEI_FP_NO_FULL_FALLBACK=1 to the script, which
+// reports mode=skipped and the gate fails open to the LLM flow.
+func scanTriageFullFallbackOn() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_TRIAGE_FULL_FALLBACK"))) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
+}
+
+// scanTriageTarget extracts the scan target from the task goal/description
+// (same extraction the seed + lightweight fingerprint use). Empty means
+// "no web target to triage": fail open.
+func scanTriageTarget(t *Task) string {
+	return firstGoalURL(t.Goal + " " + t.Description)
+}
+
+// scanTriageAlreadyRan reports whether this task already has a triage fact
+// (resume-safety: the gate must never scan the same task twice).
+func (s *Server) scanTriageAlreadyRan(t *Task) bool {
+	if t == nil || t.Store == nil {
+		return false
+	}
+	existing, err := t.Store.ListByKind(db.KindFact, 100)
+	if err != nil {
+		return false
+	}
+	for _, n := range existing {
+		if strings.Contains(string(n.Payload), `"`+scanTriageFactSubtype+`"`) {
+			return true
+		}
+	}
+	return false
+}
+
+// runScanTriageGate runs the pre-LLM triage scan for a bootstrap task.
+// It returns true when startTaskEngine must stop: the task was completed
+// clean (0 LLM tokens spent), or the task is paused/deleted/cancelled.
+// It returns false to continue to goal decomposition (normal LLM flow) —
+// including every triage failure, which fails open by design.
+func (s *Server) runScanTriageGate(ctx context.Context, t *Task) bool {
+	if !scanTriageEnabled() {
+		return false
+	}
+	if s == nil || t == nil || t.Store == nil {
+		return false
+	}
+	if s.sandboxMode != sandbox.ModeRequired || s.sandboxClient == nil {
+		log.Printf("[scan-triage] task %s: sandbox unavailable (mode=%q); proceeding to LLM flow", t.ID, s.sandboxMode)
+		return false
+	}
+	target := scanTriageTarget(t)
+	if target == "" {
+		return false
+	}
+	if s.scanTriageAlreadyRan(t) {
+		return false
+	}
+	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
+		return true
+	}
+	res, err := s.execScanTriage(ctx, t, target)
+	if err != nil {
+		log.Printf("[scan-triage] task %s: scan failed (%v); proceeding to LLM flow", t.ID, err)
+		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+			Summary: "Pre-LLM triage scan failed (" + err.Error() + "); continuing with the normal LLM flow"})
+		return false
+	}
+	verdict := decideScanTriage(res)
+	s.recordScanTriage(t, res, verdict)
+	if verdict != scanTriageCompleteClean {
+		return false
+	}
+	return s.completeScanTriageClean(t)
+}
+
+// execScanTriage runs nuclei-fp-scan once in the task worker and parses
+// the result. The Exec call itself creates the task worker container
+// (with its per-task egress proxy) on first use, so no LLM, prompt, or
+// worker loop is involved: this is the deterministic trigger.
+func (s *Server) execScanTriage(ctx context.Context, t *Task, target string) (scanTriageResult, error) {
+	info := taskSandboxRunInfo(s.m.PG(), s.engine.sandboxDataDir, t.ID)
+	env := map[string]string{}
+	if !scanTriageFullFallbackOn() {
+		env["NUCLEI_FP_NO_FULL_FALLBACK"] = "1"
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, (scanTriageExecTimeoutMS+60_000)*time.Millisecond)
+	defer cancel()
+	resp, err := s.sandboxClient.Exec(scanCtx, t.ID, sandbox.ExecRequest{
+		Argv:         []string{"nuclei-fp-scan", target, scanTriageOutputFile},
+		Workdir:      "/workspace",
+		TimeoutMS:    scanTriageExecTimeoutMS,
+		Env:          env,
+		ScopeDomains: info.ScopeDomains,
+		ScopeCIDRs:   info.ScopeCIDRs,
+	})
+	if err != nil {
+		return scanTriageResult{}, err
+	}
+	res, ok := parseNucleiFPScanSummary(resp.Stdout + "\n" + resp.Stderr)
+	if !ok {
+		return scanTriageResult{}, fmt.Errorf("no NUCLEI_FP_SCAN summary in scan output (exit=%d, stdout=%d bytes, stderr=%d bytes)",
+			resp.ExitCode, len(resp.Stdout), len(resp.Stderr))
+	}
+	if resp.ExitCode != 0 && res.Error == "" {
+		// Non-zero exit without an error summary: not a verdict, a failure.
+		return scanTriageResult{}, fmt.Errorf("nuclei-fp-scan exited %d without an error summary", resp.ExitCode)
+	}
+	res.Target = target
+	if res.Hits > 0 {
+		if hits, herr := s.fetchScanTriageShortlist(scanCtx, t); herr != nil {
+			log.Printf("[scan-triage] task %s: shortlist fetch failed (%v); fact carries the count only", t.ID, herr)
+		} else {
+			res.Shortlist = hits
+		}
+	}
+	return res, nil
+}
+
+// fetchScanTriageShortlist reads the scan output back out of the worker
+// (one cheap exec; the container is already warm) and reduces it to the
+// shortlist the fact node carries. The full file stays in /workspace.
+func (s *Server) fetchScanTriageShortlist(ctx context.Context, t *Task) ([]scanTriageHit, error) {
+	resp, err := s.sandboxClient.Exec(ctx, t.ID, sandbox.ExecRequest{
+		Argv:      []string{"head", "-n", strconv.Itoa(scanTriageMaxShortlist), scanTriageOutputFile},
+		Workdir:   "/workspace",
+		TimeoutMS: 30000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.ExitCode != 0 {
+		return nil, fmt.Errorf("head %s exited %d: %s", scanTriageOutputFile, resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	var hits []scanTriageHit
+	for _, line := range strings.Split(resp.Stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var raw struct {
+			TemplateID string `json:"template-id"`
+			Matched    string `json:"matched"`
+			Host       string `json:"host"`
+			Info       struct {
+				Name     string `json:"name"`
+				Severity string `json:"severity"`
+			} `json:"info"`
+		}
+		if err := json.Unmarshal([]byte(line), &raw); err != nil {
+			continue
+		}
+		matched := raw.Matched
+		if matched == "" {
+			matched = raw.Host
+		}
+		hits = append(hits, scanTriageHit{
+			TemplateID: raw.TemplateID,
+			Name:       raw.Info.Name,
+			Severity:   raw.Info.Severity,
+			Matched:    matched,
+		})
+	}
+	return hits, nil
+}
+
+// recordScanTriage writes the triage fact node (the handoff to the LLM
+// loop when the task proceeds, and the "no hits" report when it completes),
+// an activity line, and best-effort summary files in the task directory.
+func (s *Server) recordScanTriage(t *Task, res scanTriageResult, verdict scanTriageVerdict) {
+	summary := fmt.Sprintf("Scan triage %s: mode=%s techs=%s tags=%s templates=%d duration_s=%d hits=%d truncated=%s verdict=%s (output=%s)",
+		res.Target, res.Mode, res.Techs, res.Tags, res.Templates, res.DurationS, res.Hits, res.Truncated, verdict, scanTriageOutputFile)
+	if res.Error != "" {
+		summary += " error=" + res.Error
+	}
+	evBytes, _ := json.Marshal(res)
+	payload := map[string]any{
+		"subtype":    scanTriageFactSubtype,
+		"summary":    summary,
+		"source":     "tool_output",
+		"confidence": "observed",
+		"mode":       res.Mode,
+		"tags":       res.Tags,
+		"techs":      res.Techs,
+		"templates":  res.Templates,
+		"duration_s": res.DurationS,
+		"scan_s":     res.ScanS,
+		"hits":       res.Hits,
+		"truncated":  res.Truncated,
+		"target":     res.Target,
+		"verdict":    string(verdict),
+		"output":     scanTriageOutputFile,
+		"shortlist":  res.Shortlist,
+		"evidence":   string(evBytes),
+	}
+	factID, err := t.Store.AddNode(db.KindFact, payload, 0, "confirmed", "system", nil)
+	if err != nil {
+		log.Printf("[scan-triage] task %s: failed to record triage fact: %v", t.ID, err)
+	} else if origin, _ := t.Store.OriginFactID(); origin > 0 {
+		_ = t.Store.Link(origin, db.RelYields, factID)
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
+	s.writeScanTriageFiles(t, res, verdict)
+}
+
+// writeScanTriageFiles persists the machine-readable summary and, on the
+// clean path, a human-readable no-hits report in the task directory.
+// Best effort: the fact node is the durable record.
+func (s *Server) writeScanTriageFiles(t *Task, res scanTriageResult, verdict scanTriageVerdict) {
+	if s == nil || s.engine == nil || s.engine.sandboxDataDir == "" {
+		return
+	}
+	dir := filepath.Join(s.engine.sandboxDataDir, "tasks", t.ID)
+	if err := os.MkdirAll(dir, 0o775); err != nil {
+		log.Printf("[scan-triage] task %s: cannot create task dir %s: %v", t.ID, dir, err)
+		return
+	}
+	summaryJSON, _ := json.MarshalIndent(res, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, scanTriageSummaryFile), summaryJSON, 0o644); err != nil {
+		log.Printf("[scan-triage] task %s: cannot write %s: %v", t.ID, scanTriageSummaryFile, err)
+	}
+	if verdict != scanTriageCompleteClean {
+		return
+	}
+	report := fmt.Sprintf("# Scan triage: no hits — task completed without LLM\n\n"+
+		"- Target: %s\n- Mode: %s (techs: %s; tags: %s)\n- Templates: %d\n- Duration: %d s (scan %d s)\n- Hits: 0 (truncated: %s)\n- Raw output: %s (in the task workspace)\n\n"+
+		"The pre-LLM triage scan (fingerprint + directed nuclei scan, full-scan fallback for unknown stacks) found no hits, so this task completed without spending any LLM tokens. No findings were recorded.\n",
+		res.Target, res.Mode, res.Techs, res.Tags, res.Templates, res.DurationS, res.ScanS, res.Truncated, scanTriageOutputFile)
+	if err := os.WriteFile(filepath.Join(dir, scanTriageReportFile), []byte(report), 0o644); err != nil {
+		log.Printf("[scan-triage] task %s: cannot write %s: %v", t.ID, scanTriageReportFile, err)
+	}
+}
+
+// completeScanTriageClean settles a clean task to done without any LLM
+// call. Open seed intents are closed first so a later resume settles
+// instead of waiting silently on an intent that will never run.
+func (s *Server) completeScanTriageClean(t *Task) bool {
+	if frontier, err := t.Store.Frontier(50); err != nil {
+		log.Printf("[scan-triage] task %s: cannot list open intents: %v", t.ID, err)
+	} else {
+		for _, n := range frontier {
+			if n.Kind == db.KindIntent {
+				if err := t.Store.SetIntentState(n.ID, "done"); err != nil {
+					log.Printf("[scan-triage] task %s: cannot close seed intent #%d: %v", t.ID, n.ID, err)
+				}
+			}
+		}
+	}
+	won, err := s.m.SetTaskStatusGuarded(t.ID, "done", "")
+	if err != nil {
+		log.Printf("[scan-triage] task %s: failed to settle done: %v", t.ID, err)
+		return false
+	}
+	if !won {
+		// Already terminal (raced with a timeout/pause): stop anyway.
+		return true
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: "Scan triage found no hits; task completed without LLM (0 LLM tokens spent)"})
+	go s.reconcileConcurrency()
+	return true
+}

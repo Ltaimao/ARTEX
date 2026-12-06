@@ -46,6 +46,15 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
+	// Efficiency item 2 (§3.1 triage-first): deterministic pre-LLM gate.
+	// Runs the fingerprint-first nuclei scan in the task worker BEFORE the
+	// first LLM call in this function (goal decomposition). A clean target
+	// completes here with 0 LLM tokens; anything else (hits, scan failure,
+	// no parseable target) fails open to the normal LLM flow.
+	// See server/scan_triage.go.
+	if s.runScanTriageGate(ctx, t) {
+		return
+	}
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: "round 0 goal decomposition"})
 	goals, err := s.createGoals(ctx, t, func(r db.Activity) {
