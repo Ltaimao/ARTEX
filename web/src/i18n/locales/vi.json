@@ -1682,6 +1682,7 @@
   "Paused {count}": "Đã tạm dừng {count}",
   "Paused {count} tasks": "Đã tạm dừng {count} tác vụ",
   "Paused or terminal tasks can be archived from the current task list.": "Các tác vụ đã tạm dừng hoặc ở trạng thái cuối có thể được lưu trữ từ danh sách tác vụ hiện tại.",
+  "Paused — waiting for operator": "Đã tạm dừng — đang chờ người vận hành",
   "Peak RPM": "RPM đỉnh",
   "Pending": "Đang chờ",
   "Pending ({count})": "Đang chờ ({count})",

@@ -1682,6 +1682,7 @@
   "Paused {count}": "Duraklatıldı {count}",
   "Paused {count} tasks": "{count} görev duraklatıldı",
   "Paused or terminal tasks can be archived from the current task list.": "Duraklatılmış veya sonlanmış görevler mevcut görev listesinden arşivlenebilir.",
+  "Paused — waiting for operator": "Duraklatıldı — operatör bekleniyor",
   "Peak RPM": "Tepe RPM",
   "Pending": "Beklemede",
   "Pending ({count})": "Bekleyen ({count})",
