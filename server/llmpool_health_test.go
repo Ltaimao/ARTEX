@@ -36,6 +36,7 @@ func TestHealthSyncLoopWritesLatest(t *testing.T) {
 			clearedCh <- struct{}{}
 			return nil
 		},
+		0,
 	)
 	openUntil := time.Now().Add(time.Minute).UTC().Truncate(time.Second)
 	h.enqueue(8, healthOp{st: llmpool.State{Fails: 1, LastError: "first"}})
@@ -94,8 +95,8 @@ func TestHealthSyncRetriesFailedSave(t *testing.T) {
 			return nil
 		},
 		func(int64) error { return nil },
+		20*time.Millisecond,
 	)
-	h.retryAfter = 20 * time.Millisecond
 	h.enqueue(3, healthOp{st: llmpool.State{Fails: 2, LastError: "blip"}})
 	select {
 	case <-done:
@@ -129,6 +130,7 @@ func TestHealthSyncEnqueueDoesNotWaitOnSave(t *testing.T) {
 			return nil
 		},
 		func(int64) error { return nil },
+		0,
 	)
 	h.enqueue(4, healthOp{st: llmpool.State{Fails: 1}})
 	select {

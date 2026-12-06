@@ -26,7 +26,7 @@ func newLLMHealthRegistry(ctx context.Context, pg *db.DB) (*llmpool.Registry, *h
 	if pg == nil {
 		return llmpool.NewRegistry(nil, nil), nil
 	}
-	syncer := newHealthSync(ctx, pg.SaveLLMHealth, pg.ClearLLMHealth)
+	syncer := newHealthSync(ctx, pg.SaveLLMHealth, pg.ClearLLMHealth, 0)
 	persist := func(id int64, st llmpool.State) {
 		syncer.enqueue(id, healthOp{st: st})
 	}
@@ -66,7 +66,7 @@ type healthOp struct {
 type healthSync struct {
 	save       func(db.LLMHealth) error
 	clear      func(int64) error
-	retryAfter time.Duration // tests set a short delay; zero uses one second
+	retryAfter time.Duration // set at construction; zero uses one second
 	mu         sync.Mutex
 	writeMu    sync.Mutex // orders database calls; enqueue does not take it
 	pending    map[int64]healthOp
@@ -77,17 +77,23 @@ type healthSync struct {
 	done       chan struct{}
 }
 
-func newHealthSync(ctx context.Context, save func(db.LLMHealth) error, clear func(int64) error) *healthSync {
+// newHealthSync starts the single writer goroutine. retryAfter is fixed at
+// construction (zero uses one second in loop): the loop reads it on every
+// iteration, so writing it after the goroutine has started is a data race
+// (seen live as a CI go test -race failure in
+// TestHealthSyncRetriesFailedSave).
+func newHealthSync(ctx context.Context, save func(db.LLMHealth) error, clear func(int64) error, retryAfter time.Duration) *healthSync {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	h := &healthSync{
-		save:    save,
-		clear:   clear,
-		pending: map[int64]healthOp{},
-		applied: map[int64]uint64{},
-		wake:    make(chan struct{}, 1),
-		done:    make(chan struct{}),
+		save:       save,
+		clear:      clear,
+		retryAfter: retryAfter,
+		pending:    map[int64]healthOp{},
+		applied:    map[int64]uint64{},
+		wake:       make(chan struct{}, 1),
+		done:       make(chan struct{}),
 	}
 	go h.loop(ctx)
 	return h
