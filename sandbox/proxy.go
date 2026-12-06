@@ -23,16 +23,30 @@ type EgressProxy struct {
 	httpServer *http.Server
 	httpLn     net.Listener
 	socksLn    net.Listener
+	// relayIdleTimeout caps how long a CONNECT/SOCKS5 tunnel may sit idle
+	// (no bytes in either direction) before the relay aborts it. It kills
+	// tunnels that nuclei holds open waiting on a response that never
+	// completes (observed ~120 s stalls). Default 3 s (measured: the E2
+	// template set via proxy completes in ~105 s with 3 s, vs ~278 s with
+	// 10 s, same 18 hits); override with ARTEX_PROXY_RELAY_IDLE_TIMEOUT
+	// (seconds) in the egress-proxy binary.
+	relayIdleTimeout time.Duration
 }
 
 // NewEgressProxy creates an EgressProxy bound to Policy.
 func NewEgressProxy(policy *EgressPolicy) *EgressProxy {
-	ep := &EgressProxy{Policy: policy}
+	ep := &EgressProxy{Policy: policy, relayIdleTimeout: 3 * time.Second}
 	ep.httpServer = &http.Server{
 		Handler:           ep,
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 	return ep
+}
+
+// SetRelayIdleTimeout overrides the idle timeout for relayed CONNECT/SOCKS5
+// tunnels. A non-positive value disables the timeout.
+func (p *EgressProxy) SetRelayIdleTimeout(d time.Duration) {
+	p.relayIdleTimeout = d
 }
 
 // ServeHTTP handles both HTTP CONNECT tunnels and plain HTTP proxy requests.
@@ -83,7 +97,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	defer clientConn.Close()
 
 	_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
-	n := relayBidirectional(clientConn, buf, up)
+	n := p.relayBidirectional(clientConn, buf, up)
 	p.Policy.logDecision(host, port, addr.String(), "https-connect", "allow", n)
 }
 
@@ -229,24 +243,41 @@ func (p *EgressProxy) handleSOCKS5Conn(ctx context.Context, c net.Conn) {
 
 	_ = c.SetDeadline(time.Time{})
 	_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-	n := relayBidirectional(c, br, up)
+	n := p.relayBidirectional(c, br, up)
 	p.Policy.logDecision(host, port, addr.String(), "socks5", "allow", n)
 }
 
-func relayBidirectional(client net.Conn, clientBuf io.Reader, upstream net.Conn) int64 {
+// deadlineReader refreshes the connection's read deadline on every Read, so a
+// relayed tunnel is aborted after idle of no bytes flowing instead of hanging
+// until the peer closes (observed ~120 s with nuclei CONNECT tunnels).
+type deadlineReader struct {
+	r    io.Reader
+	c    net.Conn
+	idle time.Duration
+}
+
+func (d *deadlineReader) Read(b []byte) (int, error) {
+	if d.idle > 0 {
+		_ = d.c.SetReadDeadline(time.Now().Add(d.idle))
+	}
+	return d.r.Read(b)
+}
+
+func (p *EgressProxy) relayBidirectional(client net.Conn, clientBuf io.Reader, upstream net.Conn) int64 {
 	var wg sync.WaitGroup
 	var c2u, u2c int64
+	idle := p.relayIdleTimeout
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		c2u, _ = io.Copy(upstream, clientBuf)
+		c2u, _ = io.Copy(upstream, &deadlineReader{r: clientBuf, c: client, idle: idle})
 		if tc, ok := upstream.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		u2c, _ = io.Copy(client, upstream)
+		u2c, _ = io.Copy(client, &deadlineReader{r: upstream, c: upstream, idle: idle})
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}

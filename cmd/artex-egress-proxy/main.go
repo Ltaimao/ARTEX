@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Autumn-27/artex/sandbox"
 )
@@ -41,6 +42,9 @@ func main() {
 		log.Fatalf("[egress-proxy] invalid scope policy: %v", err)
 	}
 	proxy := sandbox.NewEgressProxy(policy)
+	if idle := envInt("ARTEX_PROXY_RELAY_IDLE_TIMEOUT", 0); idle > 0 {
+		proxy.SetRelayIdleTimeout(time.Duration(idle) * time.Second)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
