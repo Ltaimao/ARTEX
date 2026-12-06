@@ -14,7 +14,7 @@
 // already happened, so a gate inside the LLM loop can only reduce tokens,
 // never reach zero.
 //
-// Verdicts:
+// Verdicts (shortlist = severity >= low; see scanTriageActionable):
 //   - shortlist non-empty → record a scan_triage fact (shortlist + the
 //     triage.jsonl path in /workspace) and continue to the normal LLM flow.
 //     The item-1 prompt block already tells the worker "if a teammate
@@ -24,7 +24,9 @@
 //     full, truncated=none) → record the fact, close any open seed intents,
 //     settle the task to done, and return without ever calling the LLM.
 //     Lesson extraction on the terminal transition is pure SQL (db/lessons.go),
-//     so the clean path genuinely costs 0 LLM tokens.
+//     so the clean path genuinely costs 0 LLM tokens. Info-only hits do
+//     not block this verdict: they are counted in the fact, not treated
+//     as findings worth LLM time.
 //   - anything else (scan error, truncated scan, no fingerprint with the
 //     full-scan fallback switched off, no parseable target, sandbox
 //     unavailable, gate disabled) → fail open to the normal LLM flow.
@@ -95,7 +97,10 @@ type scanTriageHit struct {
 	Matched    string `json:"matched,omitempty"`
 }
 
-// scanTriageResult is the parsed outcome of one triage scan.
+// scanTriageResult is the parsed outcome of one triage scan. Hits is the
+// script's total hit count; Shortlist is the actionable subset handed to
+// the LLM loop (severity >= low — see scanTriageActionable); InfoHits is
+// the info-only count seen in the output file.
 type scanTriageResult struct {
 	Mode      string          `json:"mode"`
 	Tags      string          `json:"tags,omitempty"`
@@ -104,6 +109,7 @@ type scanTriageResult struct {
 	DurationS int             `json:"duration_s"`
 	ScanS     int             `json:"scan_s"`
 	Hits      int             `json:"hits"`
+	InfoHits  int             `json:"info_hits,omitempty"`
 	Truncated string          `json:"truncated,omitempty"`
 	Output    string          `json:"output,omitempty"`
 	Error     string          `json:"error,omitempty"`
@@ -150,13 +156,32 @@ func parseNucleiFPScanSummary(out string) (scanTriageResult, bool) {
 	}, true
 }
 
+// scanTriageActionable reports whether a hit is worth LLM time.
+// Severity "info" is a hardening note, not a vulnerability: the
+// http-missing-security-headers template alone fires one finding per
+// missing header (12 matchers), so counting info would send every ordinary
+// site — any target missing a single header — to the full LLM loop and
+// the gate would never complete anything. Unknown severity counts as
+// actionable (fail open: an unclassified hit is not proven noise).
+// DVWA still proceeds under this floor: its filtered scan carries
+// high-severity hits (dvwa-default-login, dvwa-setup).
+func scanTriageActionable(severity string) bool {
+	return !strings.EqualFold(strings.TrimSpace(severity), "info")
+}
+
 // decideScanTriage maps a parsed scan result to a verdict. Only a scan
-// that ran to completion with zero hits proves a target clean.
+// that ran to completion with zero ACTIONABLE hits proves a target clean;
+// info-only hits do not send a target to the LLM loop.
 func decideScanTriage(r scanTriageResult) scanTriageVerdict {
 	if r.Mode == "" || r.Mode == "error" || r.Mode == "skipped" || r.Error != "" {
 		return scanTriageProceed
 	}
-	if r.Hits > 0 {
+	if len(r.Shortlist) > 0 {
+		return scanTriageProceed
+	}
+	if r.Hits > len(r.Shortlist)+r.InfoHits {
+		// The output file was truncated (head cap) or never read: hits
+		// exist whose severity is unknown. Fail open.
 		return scanTriageProceed
 	}
 	if r.Truncated != "" && r.Truncated != "none" {
@@ -291,31 +316,33 @@ func (s *Server) execScanTriage(ctx context.Context, t *Task, target string) (sc
 	}
 	res.Target = target
 	if res.Hits > 0 {
-		if hits, herr := s.fetchScanTriageShortlist(scanCtx, t); herr != nil {
+		if hits, infoHits, herr := s.fetchScanTriageShortlist(scanCtx, t); herr != nil {
 			log.Printf("[scan-triage] task %s: shortlist fetch failed (%v); fact carries the count only", t.ID, herr)
 		} else {
-			res.Shortlist = hits
+			// The fact node's shortlist carries only actionable hits;
+			// info-only hits are counted, not handed to the LLM loop.
+			res.Shortlist, res.InfoHits = hits, infoHits
 		}
 	}
 	return res, nil
 }
 
 // fetchScanTriageShortlist reads the scan output back out of the worker
-// (one cheap exec; the container is already warm) and reduces it to the
-// shortlist the fact node carries. The full file stays in /workspace.
-func (s *Server) fetchScanTriageShortlist(ctx context.Context, t *Task) ([]scanTriageHit, error) {
+// (one cheap exec; the container is already warm) and splits it into the
+// actionable shortlist (severity >= low) and the info-only count. The full
+// file stays in /workspace.
+func (s *Server) fetchScanTriageShortlist(ctx context.Context, t *Task) (actionable []scanTriageHit, infoHits int, err error) {
 	resp, err := s.sandboxClient.Exec(ctx, t.ID, sandbox.ExecRequest{
 		Argv:      []string{"head", "-n", strconv.Itoa(scanTriageMaxShortlist), scanTriageOutputFile},
 		Workdir:   "/workspace",
 		TimeoutMS: 30000,
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if resp.ExitCode != 0 {
-		return nil, fmt.Errorf("head %s exited %d: %s", scanTriageOutputFile, resp.ExitCode, strings.TrimSpace(resp.Stderr))
+		return nil, 0, fmt.Errorf("head %s exited %d: %s", scanTriageOutputFile, resp.ExitCode, strings.TrimSpace(resp.Stderr))
 	}
-	var hits []scanTriageHit
 	for _, line := range strings.Split(resp.Stdout, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -337,22 +364,27 @@ func (s *Server) fetchScanTriageShortlist(ctx context.Context, t *Task) ([]scanT
 		if matched == "" {
 			matched = raw.Host
 		}
-		hits = append(hits, scanTriageHit{
+		hit := scanTriageHit{
 			TemplateID: raw.TemplateID,
 			Name:       raw.Info.Name,
 			Severity:   raw.Info.Severity,
 			Matched:    matched,
-		})
+		}
+		if scanTriageActionable(raw.Info.Severity) {
+			actionable = append(actionable, hit)
+		} else {
+			infoHits++
+		}
 	}
-	return hits, nil
+	return actionable, infoHits, nil
 }
 
 // recordScanTriage writes the triage fact node (the handoff to the LLM
 // loop when the task proceeds, and the "no hits" report when it completes),
 // an activity line, and best-effort summary files in the task directory.
 func (s *Server) recordScanTriage(t *Task, res scanTriageResult, verdict scanTriageVerdict) {
-	summary := fmt.Sprintf("Scan triage %s: mode=%s techs=%s tags=%s templates=%d duration_s=%d hits=%d truncated=%s verdict=%s (output=%s)",
-		res.Target, res.Mode, res.Techs, res.Tags, res.Templates, res.DurationS, res.Hits, res.Truncated, verdict, scanTriageOutputFile)
+	summary := fmt.Sprintf("Scan triage %s: mode=%s techs=%s tags=%s templates=%d duration_s=%d hits=%d (actionable=%d, info=%d) truncated=%s verdict=%s (output=%s)",
+		res.Target, res.Mode, res.Techs, res.Tags, res.Templates, res.DurationS, res.Hits, len(res.Shortlist), res.InfoHits, res.Truncated, verdict, scanTriageOutputFile)
 	if res.Error != "" {
 		summary += " error=" + res.Error
 	}
@@ -369,6 +401,7 @@ func (s *Server) recordScanTriage(t *Task, res scanTriageResult, verdict scanTri
 		"duration_s": res.DurationS,
 		"scan_s":     res.ScanS,
 		"hits":       res.Hits,
+		"info_hits":  res.InfoHits,
 		"truncated":  res.Truncated,
 		"target":     res.Target,
 		"verdict":    string(verdict),
@@ -405,10 +438,10 @@ func (s *Server) writeScanTriageFiles(t *Task, res scanTriageResult, verdict sca
 	if verdict != scanTriageCompleteClean {
 		return
 	}
-	report := fmt.Sprintf("# Scan triage: no hits — task completed without LLM\n\n"+
-		"- Target: %s\n- Mode: %s (techs: %s; tags: %s)\n- Templates: %d\n- Duration: %d s (scan %d s)\n- Hits: 0 (truncated: %s)\n- Raw output: %s (in the task workspace)\n\n"+
-		"The pre-LLM triage scan (fingerprint + directed nuclei scan, full-scan fallback for unknown stacks) found no hits, so this task completed without spending any LLM tokens. No findings were recorded.\n",
-		res.Target, res.Mode, res.Techs, res.Tags, res.Templates, res.DurationS, res.ScanS, res.Truncated, scanTriageOutputFile)
+	report := fmt.Sprintf("# Scan triage: no actionable hits — task completed without LLM\n\n"+
+		"- Target: %s\n- Mode: %s (techs: %s; tags: %s)\n- Templates: %d\n- Duration: %d s (scan %d s)\n- Hits: %d total (%d actionable, %d info-only; truncated: %s)\n- Raw output: %s (in the task workspace)\n\n"+
+		"The pre-LLM triage scan (fingerprint + directed nuclei scan, full-scan fallback for unknown stacks) found no actionable hits (severity >= low; info-only notes do not send a target to the LLM loop), so this task completed without spending any LLM tokens. No findings were recorded.\n",
+		res.Target, res.Mode, res.Techs, res.Tags, res.Templates, res.DurationS, res.ScanS, res.Hits, len(res.Shortlist), res.InfoHits, res.Truncated, scanTriageOutputFile)
 	if err := os.WriteFile(filepath.Join(dir, scanTriageReportFile), []byte(report), 0o644); err != nil {
 		log.Printf("[scan-triage] task %s: cannot write %s: %v", t.ID, scanTriageReportFile, err)
 	}

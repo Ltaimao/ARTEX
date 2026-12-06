@@ -47,18 +47,34 @@ func TestParseNucleiFPScanSummaryAbsent(t *testing.T) {
 	}
 }
 
+func TestScanTriageActionable(t *testing.T) {
+	for _, sev := range []string{"low", "medium", "high", "critical", "unknown", "", "LOW"} {
+		if !scanTriageActionable(sev) {
+			t.Errorf("severity %q should be actionable", sev)
+		}
+	}
+	for _, sev := range []string{"info", "Info", " INFO "} {
+		if scanTriageActionable(sev) {
+			t.Errorf("severity %q should NOT be actionable", sev)
+		}
+	}
+}
+
 func TestDecideScanTriage(t *testing.T) {
+	hit := func(sev string) scanTriageHit { return scanTriageHit{TemplateID: "x", Severity: sev} }
 	cases := []struct {
 		name string
 		in   scanTriageResult
 		want scanTriageVerdict
 	}{
-		{"hits proceed", scanTriageResult{Mode: "filtered", Hits: 19, Truncated: "run1"}, scanTriageProceed},
-		{"hits truncated proceed", scanTriageResult{Mode: "filtered", Hits: 3, Truncated: "run1"}, scanTriageProceed},
+		{"actionable hit proceeds", scanTriageResult{Mode: "filtered", Hits: 19, Truncated: "run1", Shortlist: []scanTriageHit{hit("high")}, InfoHits: 18}, scanTriageProceed},
+		{"info-only hits complete", scanTriageResult{Mode: "filtered", Hits: 5, Truncated: "none", InfoHits: 5}, scanTriageCompleteClean},
 		{"clean filtered completes", scanTriageResult{Mode: "filtered", Hits: 0, Truncated: "none"}, scanTriageCompleteClean},
 		{"clean full completes", scanTriageResult{Mode: "full", Hits: 0, Truncated: "none"}, scanTriageCompleteClean},
 		{"truncated empty proceeds", scanTriageResult{Mode: "filtered", Hits: 0, Truncated: "run1"}, scanTriageProceed},
 		{"truncated full proceeds", scanTriageResult{Mode: "full", Hits: 0, Truncated: "full"}, scanTriageProceed},
+		{"info-only but truncated proceeds", scanTriageResult{Mode: "filtered", Hits: 5, Truncated: "run1", InfoHits: 5}, scanTriageProceed},
+		{"unaccounted hits proceed", scanTriageResult{Mode: "filtered", Hits: 3, Truncated: "none"}, scanTriageProceed},
 		{"error proceeds", scanTriageResult{Mode: "error", Hits: 0, Error: "no-nuclei-templates"}, scanTriageProceed},
 		{"skipped proceeds", scanTriageResult{Mode: "skipped", Hits: 0, Error: "no-fingerprint-full-fallback-off"}, scanTriageProceed},
 		{"unknown mode proceeds", scanTriageResult{Mode: "weird", Hits: 0, Truncated: "none"}, scanTriageProceed},
