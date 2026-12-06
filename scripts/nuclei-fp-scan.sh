@@ -52,9 +52,16 @@
 #   (same scan direct takes 8 s for 297 templates, 130 s full; via proxy
 #   156 s for 297 templates, independent of -timeout/-retries/-ni and of
 #   IP-vs-hostname/-r). Hits are written to the JSONL incrementally, so each
-#   nuclei call is wrapped in `timeout` (300 s main scan, 120 s generic
+#   nuclei call is wrapped in `timeout` (900 s main scan, 120 s generic
 #   fuzzers) to bound the stall; a timeout keeps the hits found so far and
 #   is reported as truncated=... in the summary line.
+#   900 s, not 300 s: a filtered run through the egress proxy takes ~300 s
+#   for ~2,500 templates (task 12 live-worker DVWA scan: 358 s total), and
+#   six concurrent triage scans pushed run1 past the old 300 s bound, so
+#   every clean task failed open to the LLM loop (tasks 14-18, 2026-12-06).
+#   A truncated scan can never complete a task, so the bound must clear
+#   the measured via-proxy duration with headroom; the triage Exec budget
+#   (25 min) covers fingerprint + 900 s run1 + 120 s run2.
 #
 # Measured on DVWA (nuclei v3.11.1, templates v10.5.4, -c 25):
 #   full scan      130s  24 hits (11,734 templates loaded)
@@ -331,7 +338,7 @@ if [ "$TAG_LIST" = " " ]; then
     TEMPLATES=$(count_templates "")
     S1=$(date +%s)
     # shellcheck disable=SC2086
-    run_nuclei 300 full -u "$SCAN_URL" -t "$TPL_DIR" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
+    run_nuclei 900 full -u "$SCAN_URL" -t "$TPL_DIR" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
         echo "NUCLEI_FP_SCAN mode=error tags=all techs=none templates=$TEMPLATES duration_s=$(( $(date +%s) - START )) scan_s=0 hits=0 output=$OUT error=nuclei-failed" >&2
         exit 1
     }
@@ -349,7 +356,7 @@ else
     TEMPLATES=$((T1 + T2))
     S1=$(date +%s)
     # shellcheck disable=SC2086
-    run_nuclei 300 run1 -u "$SCAN_URL" -t "$TPL_DIR" -tags "$TAGS_CSV" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
+    run_nuclei 900 run1 -u "$SCAN_URL" -t "$TPL_DIR" -tags "$TAGS_CSV" -jsonl -o "$OUT" -silent -duc -c "$CONC" $RATE_ARGS $PROXY_ARGS "$@" || {
         echo "NUCLEI_FP_SCAN mode=error tags=$TAGS_CSV techs=$TECHS_CSV templates=$TEMPLATES duration_s=$(( $(date +%s) - START )) scan_s=0 hits=0 output=$OUT error=nuclei-failed" >&2
         exit 1
     }

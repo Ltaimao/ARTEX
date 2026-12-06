@@ -95,9 +95,13 @@ const (
 
 	// scanTriageExecTimeoutMS bounds one Exec call. Worst case through the
 	// egress proxy: fingerprint (httpx 90s + whatweb 120s) + template
-	// counts + run1 300s + run2 120s ≈ 11 min; 15 min leaves headroom.
-	// A timeout here fails the gate open, it never completes a task.
-	scanTriageExecTimeoutMS = 900000
+	// counts + run1 900s + run2 120s ≈ 20 min; 25 min leaves headroom.
+	// A filtered run via the proxy measures ~300s for ~2,500 templates
+	// (task 12: 358s total), and six concurrent triage scans pushed run1
+	// past the old 300s bound, so every clean task failed open to the LLM
+	// loop (tasks 14-18). A timeout here fails the gate open, it never
+	// completes a task.
+	scanTriageExecTimeoutMS = 1500000
 
 	// scanTriageMaxShortlist caps how many hits the fact node carries.
 	// The full list stays in triage.jsonl in the workspace.
