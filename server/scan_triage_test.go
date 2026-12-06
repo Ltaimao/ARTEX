@@ -2,6 +2,7 @@ package server
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -67,14 +68,16 @@ func TestDecideScanTriage(t *testing.T) {
 		in   scanTriageResult
 		want scanTriageVerdict
 	}{
-		{"actionable hit proceeds", scanTriageResult{Mode: "filtered", Hits: 19, Truncated: "run1", Shortlist: []scanTriageHit{hit("high")}, InfoHits: 18}, scanTriageProceed},
-		{"info-only hits complete", scanTriageResult{Mode: "filtered", Hits: 5, Truncated: "none", InfoHits: 5}, scanTriageCompleteClean},
-		{"clean filtered completes", scanTriageResult{Mode: "filtered", Hits: 0, Truncated: "none"}, scanTriageCompleteClean},
-		{"clean full completes", scanTriageResult{Mode: "full", Hits: 0, Truncated: "none"}, scanTriageCompleteClean},
-		{"truncated empty proceeds", scanTriageResult{Mode: "filtered", Hits: 0, Truncated: "run1"}, scanTriageProceed},
-		{"truncated full proceeds", scanTriageResult{Mode: "full", Hits: 0, Truncated: "full"}, scanTriageProceed},
-		{"info-only but truncated proceeds", scanTriageResult{Mode: "filtered", Hits: 5, Truncated: "run1", InfoHits: 5}, scanTriageProceed},
-		{"unaccounted hits proceed", scanTriageResult{Mode: "filtered", Hits: 3, Truncated: "none"}, scanTriageProceed},
+		{"actionable hit proceeds", scanTriageResult{Mode: "filtered", Hits: 19, Truncated: "run1", ReachedTarget: true, Shortlist: []scanTriageHit{hit("high")}, InfoHits: 18}, scanTriageProceed},
+		{"info-only hits complete", scanTriageResult{Mode: "filtered", Hits: 5, Truncated: "none", ReachedTarget: true, InfoHits: 5}, scanTriageCompleteClean},
+		{"clean filtered completes", scanTriageResult{Mode: "filtered", Hits: 0, Truncated: "none", ReachedTarget: true}, scanTriageCompleteClean},
+		{"clean full completes", scanTriageResult{Mode: "full", Hits: 0, Truncated: "none", ReachedTarget: true}, scanTriageCompleteClean},
+		{"truncated empty proceeds", scanTriageResult{Mode: "filtered", Hits: 0, Truncated: "run1", ReachedTarget: true}, scanTriageProceed},
+		{"truncated full proceeds", scanTriageResult{Mode: "full", Hits: 0, Truncated: "full", ReachedTarget: true}, scanTriageProceed},
+		{"info-only but truncated proceeds", scanTriageResult{Mode: "filtered", Hits: 5, Truncated: "run1", ReachedTarget: true, InfoHits: 5}, scanTriageProceed},
+		{"unaccounted hits proceed", scanTriageResult{Mode: "filtered", Hits: 3, Truncated: "none", ReachedTarget: true}, scanTriageProceed},
+		{"unreached target never completes", scanTriageResult{Mode: "filtered", Hits: 0, Truncated: "none", ReachedTarget: false}, scanTriageProceed},
+		{"unreached info hits never complete", scanTriageResult{Mode: "full", Hits: 9, Truncated: "none", ReachedTarget: false, InfoHits: 9}, scanTriageProceed},
 		{"error proceeds", scanTriageResult{Mode: "error", Hits: 0, Error: "no-nuclei-templates"}, scanTriageProceed},
 		{"skipped proceeds", scanTriageResult{Mode: "skipped", Hits: 0, Error: "no-fingerprint-full-fallback-off"}, scanTriageProceed},
 		{"unknown mode proceeds", scanTriageResult{Mode: "weird", Hits: 0, Truncated: "none"}, scanTriageProceed},
@@ -83,6 +86,29 @@ func TestDecideScanTriage(t *testing.T) {
 		if got := decideScanTriage(c.in); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+func TestScanTriageReachedTarget(t *testing.T) {
+	dir := t.TempDir()
+	auditDir := filepath.Join(dir, "egress-audit", "99")
+	if err := os.MkdirAll(auditDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rows := "{\"task_id\":\"99\",\"host\":\"clean1\",\"decision\":\"deny\"}\n" +
+		"{\"task_id\":\"99\",\"host\":\"clean1\",\"decision\":\"allow\"}\n"
+	if err := os.WriteFile(filepath.Join(auditDir, "egress.jsonl"), []byte(rows), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{engine: &Engine{sandboxDataDir: dir}}
+	if !s.scanTriageReachedTarget(&Task{ID: "99"}, "clean1") {
+		t.Fatal("expected reached for an allowed host")
+	}
+	if s.scanTriageReachedTarget(&Task{ID: "99"}, "other") {
+		t.Fatal("expected unreached for a host with no allow")
+	}
+	if s.scanTriageReachedTarget(&Task{ID: "100"}, "clean1") {
+		t.Fatal("expected unreached for a missing audit file")
 	}
 }
 

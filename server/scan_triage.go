@@ -29,9 +29,23 @@
 //     as findings worth LLM time.
 //   - anything else (scan error, truncated scan, no fingerprint with the
 //     full-scan fallback switched off, no parseable target, sandbox
-//     unavailable, gate disabled) → fail open to the normal LLM flow.
-//     A truncated scan cannot prove a target clean, so it never completes
-//     a task.
+//     unavailable, gate disabled, or the scan never reached the target)
+//     → fail open to the normal LLM flow. A truncated scan cannot prove
+//     a target clean, so it never completes a task.
+//
+// Two hard lessons from the first live run (task 13, clean1):
+//   - Scope race: the gate runs ~1s after task creation, but scope rows
+//     are added by the operator right AFTER creation. Scanning before
+//     the rows land builds the egress proxy with EMPTY scope, so every
+//     request is denied. The gate therefore waits (up to 120s) for
+//     non-empty scope before scanning.
+//   - Bogus clean: with every request denied, the scan still "matched"
+//     the proxy's 403 page (http-missing-security-headers, info) 9 times
+//     — a scan that never touched the target looked clean. The gate
+//     therefore verifies reachability against the egress audit
+//     (dataDir/egress-audit/<id>/egress.jsonl): a task completes clean
+//     only when the audit shows at least one ALLOWED request to the
+//     target host. No allow → fail open, never complete.
 //
 // The full-scan fallback is the item-1 script's own behaviour (no
 // fingerprint → full scan). It is on by default; setting
@@ -48,10 +62,12 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -102,19 +118,24 @@ type scanTriageHit struct {
 // the LLM loop (severity >= low — see scanTriageActionable); InfoHits is
 // the info-only count seen in the output file.
 type scanTriageResult struct {
-	Mode      string          `json:"mode"`
-	Tags      string          `json:"tags,omitempty"`
-	Techs     string          `json:"techs,omitempty"`
-	Templates int             `json:"templates"`
-	DurationS int             `json:"duration_s"`
-	ScanS     int             `json:"scan_s"`
-	Hits      int             `json:"hits"`
-	InfoHits  int             `json:"info_hits,omitempty"`
-	Truncated string          `json:"truncated,omitempty"`
-	Output    string          `json:"output,omitempty"`
-	Error     string          `json:"error,omitempty"`
-	Target    string          `json:"target"`
-	Shortlist []scanTriageHit `json:"shortlist,omitempty"`
+	Mode      string `json:"mode"`
+	Tags      string `json:"tags,omitempty"`
+	Techs     string `json:"techs,omitempty"`
+	Templates int    `json:"templates"`
+	DurationS int    `json:"duration_s"`
+	ScanS     int    `json:"scan_s"`
+	Hits      int    `json:"hits"`
+	InfoHits  int    `json:"info_hits,omitempty"`
+	// ReachedTarget is true when the egress audit shows at least one
+	// ALLOWED request to the target host during the scan. False means
+	// the scan never touched the target (e.g. empty scope at scan time)
+	// and the result must never complete a task.
+	ReachedTarget bool            `json:"reached_target"`
+	Truncated     string          `json:"truncated,omitempty"`
+	Output        string          `json:"output,omitempty"`
+	Error         string          `json:"error,omitempty"`
+	Target        string          `json:"target"`
+	Shortlist     []scanTriageHit `json:"shortlist,omitempty"`
 }
 
 // scanTriageVerdict is what the gate decides from a parsed scan result.
@@ -182,6 +203,11 @@ func decideScanTriage(r scanTriageResult) scanTriageVerdict {
 	if r.Hits > len(r.Shortlist)+r.InfoHits {
 		// The output file was truncated (head cap) or never read: hits
 		// exist whose severity is unknown. Fail open.
+		return scanTriageProceed
+	}
+	if !r.ReachedTarget {
+		// The scan never touched the target (empty scope, proxy deny):
+		// its hits are the proxy's own error pages, not target signal.
 		return scanTriageProceed
 	}
 	if r.Truncated != "" && r.Truncated != "none" {
@@ -267,6 +293,10 @@ func (s *Server) runScanTriageGate(ctx context.Context, t *Task) bool {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return true
 	}
+	s.waitScanTriageScope(ctx, t)
+	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
+		return true
+	}
 	res, err := s.execScanTriage(ctx, t, target)
 	if err != nil {
 		log.Printf("[scan-triage] task %s: scan failed (%v); proceeding to LLM flow", t.ID, err)
@@ -280,6 +310,68 @@ func (s *Server) runScanTriageGate(ctx context.Context, t *Task) bool {
 		return false
 	}
 	return s.completeScanTriageClean(t)
+}
+
+// waitScanTriageScope polls until the task has egress scope (domains or
+// CIDRs) or the deadline passes. Scope rows are added by the operator
+// right after task creation, but the gate runs ~1s after creation —
+// scanning before the rows land builds the egress proxy with EMPTY scope
+// and every request is denied (seen live on task 13: 16,229 denies, 0
+// allows; the scan then "matched" the proxy's 403 page). The wait is
+// bounded (120s); a task that genuinely has no scope proceeds anyway and
+// the reachability check fails the gate open.
+func (s *Server) waitScanTriageScope(ctx context.Context, t *Task) {
+	const waitTimeout = 120 * time.Second
+	deadline := time.Now().Add(waitTimeout)
+	for {
+		info := taskSandboxRunInfo(s.m.PG(), s.engine.sandboxDataDir, t.ID)
+		if len(info.ScopeDomains) > 0 || len(info.ScopeCIDRs) > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			log.Printf("[scan-triage] task %s: no egress scope after %s; proceeding anyway (reachability check will fail the gate open if the target is unreachable)", t.ID, waitTimeout)
+			return
+		}
+		select {
+		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// scanTriageReachedTarget reports whether the egress audit shows at least
+// one ALLOWED request to the target host. It is the ground truth that the
+// scan actually touched the target: with empty scope every request is
+// denied, yet nuclei still "matches" the proxy's 403 error page, so a
+// hit count alone cannot prove the target was reached. A missing or
+// unreadable audit fails closed (false → gate fails open).
+func (s *Server) scanTriageReachedTarget(t *Task, targetHost string) bool {
+	if s == nil || s.engine == nil || s.engine.sandboxDataDir == "" || targetHost == "" {
+		return false
+	}
+	path := filepath.Join(s.engine.sandboxDataDir, "egress-audit", t.ID, "egress.jsonl")
+	f, err := os.Open(path)
+	if err != nil {
+		log.Printf("[scan-triage] task %s: cannot read egress audit %s: %v", t.ID, path, err)
+		return false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		var rec struct {
+			Host     string `json:"host"`
+			Decision string `json:"decision"`
+		}
+		if json.Unmarshal(sc.Bytes(), &rec) != nil {
+			continue
+		}
+		if rec.Decision == "allow" && strings.EqualFold(rec.Host, targetHost) {
+			return true
+		}
+	}
+	return false
 }
 
 // execScanTriage runs nuclei-fp-scan once in the task worker and parses
@@ -315,6 +407,9 @@ func (s *Server) execScanTriage(ctx context.Context, t *Task, target string) (sc
 		return scanTriageResult{}, fmt.Errorf("nuclei-fp-scan exited %d without an error summary", resp.ExitCode)
 	}
 	res.Target = target
+	if u, uerr := url.Parse(target); uerr == nil && u.Hostname() != "" {
+		res.ReachedTarget = s.scanTriageReachedTarget(t, u.Hostname())
+	}
 	if res.Hits > 0 {
 		if hits, infoHits, herr := s.fetchScanTriageShortlist(scanCtx, t); herr != nil {
 			log.Printf("[scan-triage] task %s: shortlist fetch failed (%v); fact carries the count only", t.ID, herr)
@@ -383,31 +478,32 @@ func (s *Server) fetchScanTriageShortlist(ctx context.Context, t *Task) (actiona
 // loop when the task proceeds, and the "no hits" report when it completes),
 // an activity line, and best-effort summary files in the task directory.
 func (s *Server) recordScanTriage(t *Task, res scanTriageResult, verdict scanTriageVerdict) {
-	summary := fmt.Sprintf("Scan triage %s: mode=%s techs=%s tags=%s templates=%d duration_s=%d hits=%d (actionable=%d, info=%d) truncated=%s verdict=%s (output=%s)",
-		res.Target, res.Mode, res.Techs, res.Tags, res.Templates, res.DurationS, res.Hits, len(res.Shortlist), res.InfoHits, res.Truncated, verdict, scanTriageOutputFile)
+	summary := fmt.Sprintf("Scan triage %s: mode=%s techs=%s tags=%s templates=%d duration_s=%d hits=%d (actionable=%d, info=%d) reached_target=%v truncated=%s verdict=%s (output=%s)",
+		res.Target, res.Mode, res.Techs, res.Tags, res.Templates, res.DurationS, res.Hits, len(res.Shortlist), res.InfoHits, res.ReachedTarget, res.Truncated, verdict, scanTriageOutputFile)
 	if res.Error != "" {
 		summary += " error=" + res.Error
 	}
 	evBytes, _ := json.Marshal(res)
 	payload := map[string]any{
-		"subtype":    scanTriageFactSubtype,
-		"summary":    summary,
-		"source":     "tool_output",
-		"confidence": "observed",
-		"mode":       res.Mode,
-		"tags":       res.Tags,
-		"techs":      res.Techs,
-		"templates":  res.Templates,
-		"duration_s": res.DurationS,
-		"scan_s":     res.ScanS,
-		"hits":       res.Hits,
-		"info_hits":  res.InfoHits,
-		"truncated":  res.Truncated,
-		"target":     res.Target,
-		"verdict":    string(verdict),
-		"output":     scanTriageOutputFile,
-		"shortlist":  res.Shortlist,
-		"evidence":   string(evBytes),
+		"subtype":        scanTriageFactSubtype,
+		"summary":        summary,
+		"source":         "tool_output",
+		"confidence":     "observed",
+		"mode":           res.Mode,
+		"tags":           res.Tags,
+		"techs":          res.Techs,
+		"templates":      res.Templates,
+		"duration_s":     res.DurationS,
+		"scan_s":         res.ScanS,
+		"hits":           res.Hits,
+		"info_hits":      res.InfoHits,
+		"reached_target": res.ReachedTarget,
+		"truncated":      res.Truncated,
+		"target":         res.Target,
+		"verdict":        string(verdict),
+		"output":         scanTriageOutputFile,
+		"shortlist":      res.Shortlist,
+		"evidence":       string(evBytes),
 	}
 	factID, err := t.Store.AddNode(db.KindFact, payload, 0, "confirmed", "system", nil)
 	if err != nil {
